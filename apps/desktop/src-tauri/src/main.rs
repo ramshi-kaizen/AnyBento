@@ -57,6 +57,20 @@ fn start_job(
     Ok(job_id)
 }
 
+/// Peak levels of an audio file for the trim selector. Decoding runs off the UI thread.
+#[tauri::command]
+async fn audio_waveform(
+    path: PathBuf,
+    bins: usize,
+) -> Result<anybento_engine_audio::Waveform, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        anybento_engine_audio::waveform(&path, bins.clamp(16, 4000))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn cancel_job(state: State<'_, AppState>, job_id: JobId) -> bool {
     state.jobs.cancel(job_id)
@@ -111,6 +125,7 @@ fn main() {
             list_operations,
             start_job,
             cancel_job,
+            audio_waveform,
             pick_inputs,
             pick_folder
         ])

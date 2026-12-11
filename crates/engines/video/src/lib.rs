@@ -41,6 +41,8 @@ fn video_input(label: &str, extensions: &[&str]) -> InputSpec {
 fn number(key: &str, label: &str, default: f64, min: f64, max: f64, step: f64) -> ParamSpec {
     ParamSpec {
         key: key.into(),
+        visible_when: Vec::new(),
+        help: None,
         label: label.into(),
         kind: ParamKind::Number {
             default,

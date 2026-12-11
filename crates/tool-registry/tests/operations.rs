@@ -128,19 +128,19 @@ fn ext_of(path: &Path) -> String {
 }
 
 #[test]
-fn registry_holds_the_nineteen_operations_once_each() {
+fn registry_holds_every_operation_once() {
     let registry = default_registry();
     let descriptors = registry.descriptors();
-    assert_eq!(descriptors.len(), 19);
+    assert_eq!(descriptors.len(), 20);
     let ids: HashSet<_> = descriptors.iter().map(|d| d.id.clone()).collect();
-    assert_eq!(ids.len(), 19, "operation ids must be unique");
+    assert_eq!(ids.len(), 20, "operation ids must be unique");
 
     let mut per_group = std::collections::BTreeMap::new();
     for d in &descriptors {
         *per_group.entry(d.group.as_str()).or_insert(0) += 1;
     }
     assert_eq!(per_group["Video"], 5);
-    assert_eq!(per_group["Audio"], 3);
+    assert_eq!(per_group["Audio"], 4);
     assert_eq!(per_group["PDF"], 1);
     assert_eq!(per_group["Archive"], 2);
     assert_eq!(per_group["Photo"], 4);
@@ -576,4 +576,199 @@ fn audio_convert_copy_refuses_effects() {
     );
     let err = op.run(&req, &ctx).unwrap_err().to_string();
     assert!(err.contains("Copy"), "unexpected error: {err}");
+}
+
+#[test]
+fn audio_compressor_mp3_targets_a_share_of_the_size() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let mp3 = ws.path().join("sample.mp3");
+    ffmpeg(&[
+        "-i",
+        ws.path().join("sample.wav").to_str().unwrap(),
+        "-b:a",
+        "320k",
+        mp3.to_str().unwrap(),
+    ]);
+    let input_size = fs::metadata(&mp3).unwrap().len();
+    let out = run(
+        "audio.compress",
+        request(
+            &[mp3],
+            ws.path(),
+            json!({ "input_type": "mp3", "percentage": 40 }),
+        ),
+    );
+    assert_eq!(ext_of(&out[0]), "mp3");
+    assert!(
+        fs::metadata(&out[0]).unwrap().len() < input_size,
+        "output should be smaller than the input"
+    );
+}
+
+#[test]
+fn audio_compressor_wav_writes_flac() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let wav = ws.path().join("sample.wav");
+    let input_size = fs::metadata(&wav).unwrap().len();
+    let out = run(
+        "audio.compress",
+        request(
+            &[wav],
+            ws.path(),
+            json!({ "input_type": "wav", "level": "strong" }),
+        ),
+    );
+    assert_eq!(ext_of(&out[0]), "flac");
+    assert!(fs::metadata(&out[0]).unwrap().len() < input_size);
+}
+
+#[test]
+fn audio_compressor_mp3_targets_a_size_in_mb() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let mp3 = ws.path().join("sample.mp3");
+    ffmpeg(&[
+        "-i",
+        ws.path().join("sample.wav").to_str().unwrap(),
+        "-b:a",
+        "320k",
+        mp3.to_str().unwrap(),
+    ]);
+    let input_size = fs::metadata(&mp3).unwrap().len();
+    let out = run(
+        "audio.compress",
+        request(
+            &[mp3],
+            ws.path(),
+            json!({ "input_type": "mp3", "method": "size_mb", "size_mb": "0.02" }),
+        ),
+    );
+    assert!(fs::metadata(&out[0]).unwrap().len() < input_size);
+}
+
+#[test]
+fn audio_compressor_mp3_quality_levels() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let mp3 = ws.path().join("sample.mp3");
+    ffmpeg(&[
+        "-i",
+        ws.path().join("sample.wav").to_str().unwrap(),
+        mp3.to_str().unwrap(),
+    ]);
+    for quality in ["high", "medium", "low"] {
+        let out = run(
+            "audio.compress",
+            request(
+                std::slice::from_ref(&mp3),
+                ws.path(),
+                json!({ "input_type": "mp3", "method": "quality", "quality": quality }),
+            ),
+        );
+        assert_eq!(ext_of(&out[0]), "mp3");
+    }
+}
+
+#[test]
+fn audio_compressor_mb_target_requires_a_value() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let mp3 = ws.path().join("sample.mp3");
+    ffmpeg(&[
+        "-i",
+        ws.path().join("sample.wav").to_str().unwrap(),
+        mp3.to_str().unwrap(),
+    ]);
+    let registry = default_registry();
+    let op = registry.get("audio.compress").unwrap();
+    let ctx = JobContext::new(CancelToken::new(), Arc::new(|_: Progress| {}));
+    let req = request(
+        &[mp3],
+        ws.path(),
+        json!({ "input_type": "mp3", "method": "size_mb", "size_mb": "" }),
+    );
+    let err = op.run(&req, &ctx).unwrap_err().to_string();
+    assert!(
+        err.contains("enter the target size"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn audio_waveform_reports_length_and_peaks() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let wave = anybento_engine_audio::waveform(&ws.path().join("sample.wav"), 64).unwrap();
+    assert!(
+        (wave.duration - 2.0).abs() < 0.05,
+        "duration was {}",
+        wave.duration
+    );
+    assert_eq!(wave.peaks.len(), 64);
+    let top = wave.peaks.iter().copied().fold(0.0f32, f32::max);
+    assert!(
+        (top - 1.0).abs() < 1e-6,
+        "peaks should be normalised, top was {top}"
+    );
+}
+
+#[test]
+fn audio_merge_cuts_each_selection_before_joining() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let inputs = [ws.path().join("sample.wav"), ws.path().join("sample2.wav")];
+    // First file: 0.5 s to 1.5 s (1 s). Second file: whole (1 s). Total about 2 s.
+    let out = run(
+        "audio.concat",
+        request(
+            &inputs,
+            ws.path(),
+            json!({ "format": "wav", "ranges": "[{\"start\":0.5,\"end\":1.5},null]" }),
+        ),
+    );
+    let wave = anybento_engine_audio::waveform(&out[0], 16).unwrap();
+    assert!((wave.duration - 2.0).abs() < 0.1, "merged length was {}", wave.duration);
+}
+
+#[test]
+fn audio_merge_refuses_an_empty_selection() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let inputs = [ws.path().join("sample.wav"), ws.path().join("sample2.wav")];
+    let registry = default_registry();
+    let op = registry.get("audio.concat").unwrap();
+    let ctx = JobContext::new(CancelToken::new(), Arc::new(|_: Progress| {}));
+    let req = request(
+        &inputs,
+        ws.path(),
+        json!({ "format": "wav", "ranges": "[{\"start\":1.5,\"end\":0.5},null]" }),
+    );
+    let err = op.run(&req, &ctx).unwrap_err().to_string();
+    assert!(err.contains("empty"), "unexpected error: {err}");
 }

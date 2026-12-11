@@ -14,10 +14,18 @@ export type ParamKind =
   | { type: "slider"; default: number; min: number; max: number; step: number; help: string }
   | { type: "toggle"; default: boolean; help: string };
 
+/// Shows a parameter only when another parameter has this value.
+export interface Condition {
+  key: string;
+  value: string;
+}
+
 export interface ParamSpec {
   key: string;
   label: string;
   kind: ParamKind;
+  visible_when: Condition[];
+  help: string | null;
 }
 
 export interface InputSpec {
@@ -34,6 +42,18 @@ export interface OperationDescriptor {
   tone: Tone;
   input: InputSpec;
   params: ParamSpec[];
+}
+
+/// A part of an audio file to keep, in seconds.
+export interface Range {
+  start: number;
+  end: number;
+}
+
+/// Peak levels and length of an audio file, from the backend.
+export interface Waveform {
+  duration: number;
+  peaks: number[];
 }
 
 export type ParamValue = string | number | boolean;

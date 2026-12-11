@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { JobEvent, OperationDescriptor, ParamValue } from "./types";
+import type { JobEvent, OperationDescriptor, ParamValue, Waveform } from "./types";
 
 export interface StartJobRequest {
   operationId: string;
@@ -17,6 +17,9 @@ export const pickInputs = (op: OperationDescriptor) =>
     extensions: op.input.extensions,
     multiple: op.input.multiple,
   });
+
+export const audioWaveform = (path: string, bins: number) =>
+  invoke<Waveform>("audio_waveform", { path, bins });
 
 export const pickFolder = () => invoke<string | null>("pick_folder");
 

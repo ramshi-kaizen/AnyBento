@@ -61,6 +61,8 @@ fn save_for_extension(img: &DynamicImage, path: &Path) -> OpResult<()> {
 fn format_param() -> ParamSpec {
     ParamSpec {
         key: "format".into(),
+        visible_when: Vec::new(),
+        help: None,
         label: "Output format".into(),
         kind: ParamKind::Select {
             default: "png".into(),
@@ -136,6 +138,8 @@ impl Operation for PhotoCompressScale {
             params: vec![
                 ParamSpec {
                     key: "scale".into(),
+                    visible_when: Vec::new(),
+                    help: None,
                     label: "Scale (%)".into(),
                     kind: ParamKind::Number {
                         default: 50.0,
@@ -146,6 +150,8 @@ impl Operation for PhotoCompressScale {
                 },
                 ParamSpec {
                     key: "quality".into(),
+                    visible_when: Vec::new(),
+                    help: None,
                     label: "JPEG quality".into(),
                     kind: ParamKind::Number {
                         default: 75.0,
@@ -215,6 +221,8 @@ impl Operation for PhotoResizeFixed {
             params: vec![
                 ParamSpec {
                     key: "width".into(),
+                    visible_when: Vec::new(),
+                    help: None,
                     label: "Width (px)".into(),
                     kind: ParamKind::Number {
                         default: 1080.0,
@@ -225,6 +233,8 @@ impl Operation for PhotoResizeFixed {
                 },
                 ParamSpec {
                     key: "height".into(),
+                    visible_when: Vec::new(),
+                    help: None,
                     label: "Height (px)".into(),
                     kind: ParamKind::Number {
                         default: 1080.0,
@@ -295,6 +305,8 @@ impl Operation for GifExtractPhoto {
             },
             params: vec![ParamSpec {
                 key: "frame".into(),
+                visible_when: Vec::new(),
+                help: None,
                 label: "Frame number (starts at 0)".into(),
                 kind: ParamKind::Number {
                     default: 0.0,

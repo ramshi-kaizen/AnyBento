@@ -1,93 +1,208 @@
+import { useEffect, useState } from "react";
 import { ArrowLeft, ChevronDown } from "lucide-react";
+import { audioWaveform } from "../lib/api";
 import type { JobView } from "../lib/jobs";
-import type { OperationDescriptor, ParamValue } from "../lib/types";
-import { fileName } from "../lib/groups";
+import type { OperationDescriptor, ParamValue, Range, Waveform } from "../lib/types";
+import { fileName, visibleParams } from "../lib/groups";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { JobList } from "./JobList";
+import { MergeFiles } from "./MergeFiles";
+import { TrimSelector } from "./TrimSelector";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 
 interface Props {
   op: OperationDescriptor;
   inputs: string[];
+  ranges: Record<string, Range>;
   outputDir: string | null;
   values: Record<string, ParamValue>;
   error: string | null;
   jobs: JobView[];
   onBack: () => void;
+  onReset: () => void;
   onChooseInputs: () => void;
   onChooseOutput: () => void;
   onResetOutput: () => void;
   onChange: (key: string, value: ParamValue) => void;
+  onChangeMany: (changes: Record<string, ParamValue>) => void;
+  onRemoveInput: (path: string) => void;
+  onSetRange: (path: string, start: number, end: number) => void;
   onRun: () => void;
   onCancel: (jobId: number) => void;
   onDismiss: (jobId: number) => void;
 }
 
-const SECTION = "rounded-xl bg-tile p-4 ring-1 ring-cream/15";
+const CARD = "rounded-2xl bg-tile p-4";
+const CAPTION = "text-xs font-medium uppercase tracking-[0.15em] text-muted";
+const CONTROL = "h-11 rounded-xl bg-page px-4 text-sm text-fg ring-1 ring-line focus:outline-none focus:ring-2 focus:ring-blue";
 
-/// Full-screen settings for one tool, opened from its tile. Back returns to the tool list.
+/// Number of bars drawn in the trim waveform.
+const WAVEFORM_BARS = 240;
+
+/// Full settings page for one tool. The back button returns to the tool list.
 export function ToolPage(props: Props) {
-  const { op, inputs, outputDir, values, error, jobs } = props;
+  const { op, inputs, outputDir, values, error, jobs, onChangeMany } = props;
   const ready = inputs.length > 0;
+  const isTrim = op.id === "audio.trim";
+  const isMerge = op.id === "audio.concat";
+  const firstInput = inputs[0];
+
+  const [wave, setWave] = useState<Waveform | null>(null);
+  const [waveError, setWaveError] = useState<string | null>(null);
+  const [loadingWave, setLoadingWave] = useState(false);
+
+  // Reads the waveform of the chosen file and selects the whole file.
+  useEffect(() => {
+    if (!isTrim) return;
+    setWave(null);
+    setWaveError(null);
+    if (!firstInput) return;
+    let active = true;
+    setLoadingWave(true);
+    audioWaveform(firstInput, WAVEFORM_BARS)
+      .then((result) => {
+        if (!active) return;
+        setWave(result);
+        if (result.duration > 0) {
+          onChangeMany({ start: "0", end: result.duration.toFixed(3) });
+        }
+      })
+      .catch((e) => active && setWaveError(String(e)))
+      .finally(() => active && setLoadingWave(false));
+    return () => {
+      active = false;
+    };
+    // The selection is set once per file; onChangeMany is stable enough for that.
+  }, [isTrim, firstInput]);
+
+  const formParams = visibleParams(op, values).filter(
+    (param) => !isTrim || (param.key !== "start" && param.key !== "end"),
+  );
+  const trimStart = Number.parseFloat(String(values.start ?? "0")) || 0;
+  const trimEndValue = String(values.end ?? "");
+  const trimEnd = trimEndValue === "" ? (wave?.duration ?? 0) : Number.parseFloat(trimEndValue) || 0;
 
   return (
     <section aria-label={`${op.label} settings`} className="space-y-4">
-      <header className="flex items-center gap-3">
-        <Button variant="ghost" onClick={props.onBack} aria-label="Back to all tools">
+      <header className="flex items-center gap-4">
+        <button
+          type="button"
+          onClick={props.onBack}
+          aria-label="Back to all tools"
+          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-tile text-fg ring-1 ring-line transition hover:bg-line focus-visible:outline-2 focus-visible:outline-blue"
+        >
           <ArrowLeft size={18} aria-hidden="true" />
-          Back
-        </Button>
+        </button>
         <div className="min-w-0">
-          <p className="text-xs uppercase tracking-wide text-cream/60">{op.group}</p>
-          <h1 className="truncate text-2xl font-bold">{op.label}</h1>
+          <p className={CAPTION}>{op.group}</p>
+          <h1 className="truncate text-3xl font-bold tracking-tight">{op.label}</h1>
         </div>
+        <Button variant="light" className="ml-auto shrink-0" onClick={props.onReset}>
+          Reset
+        </Button>
       </header>
 
-      <div className={SECTION}>
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs uppercase tracking-wide text-cream/60">{op.input.label}</span>
-          <Button onClick={props.onChooseInputs}>{ready ? "Change" : "Choose"}</Button>
+      {isMerge ? (
+        <MergeFiles
+          inputs={inputs}
+          ranges={props.ranges}
+          onAdd={props.onChooseInputs}
+          onRemove={props.onRemoveInput}
+          onSetRange={props.onSetRange}
+        />
+      ) : (
+      <div className={`${CARD} flex items-center justify-between gap-3`}>
+        <div className="min-w-0">
+          <p className={CAPTION}>{op.input.label}</p>
+          {inputs.length > 0 ? (
+            <ul className="mt-2 max-h-40 space-y-1 overflow-auto text-sm text-fg">
+              {inputs.map((path) => (
+                <li key={path} className="truncate" title={path}>
+                  {fileName(path)}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="mt-2 text-sm text-muted">No file chosen yet.</p>
+          )}
         </div>
-        {ready ? (
-          <ul className="mt-2 max-h-40 space-y-1 overflow-auto text-sm text-cream/90">
-            {inputs.map((path) => (
-              <li key={path} className="truncate" title={path}>
-                {fileName(path)}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="mt-2 text-sm text-cream/60">No file chosen yet.</p>
-        )}
+        <Button variant="dark" onClick={props.onChooseInputs}>
+          {ready ? "Change" : "Choose"}
+        </Button>
       </div>
+      )}
 
-      {op.params.length > 0 && (
-        <div className={`${SECTION} space-y-5`}>
-          {op.params.map((param) => {
+      {isTrim && (
+        <div className={CARD}>
+          <TrimSelector
+            src={firstInput ? convertFileSrc(firstInput) : null}
+            wave={wave}
+            loading={loadingWave}
+            error={waveError}
+            start={trimStart}
+            end={trimEnd}
+            onChange={(start, end) =>
+              onChangeMany({ start: start.toFixed(3), end: end.toFixed(3) })
+            }
+          />
+        </div>
+      )}
+
+      {formParams.length > 0 && (
+        <div className={`${CARD} grid grid-cols-2 gap-x-3 gap-y-5`}>
+          {formParams.map((param) => {
             const id = `param-${op.id}-${param.key}`;
             const value = values[param.key] ?? param.kind.default;
 
             if (param.kind.type === "toggle") {
               return (
-                <label key={param.key} htmlFor={id} className="flex items-start gap-3">
+                <label key={param.key} htmlFor={id} className="col-span-2 flex items-start gap-3">
                   <input
                     id={id}
                     type="checkbox"
                     checked={value === true}
                     onChange={(e) => props.onChange(param.key, e.target.checked)}
-                    className="mt-0.5 h-4 w-4 shrink-0 accent-lime"
+                    className="mt-0.5 h-5 w-5 shrink-0 accent-blue"
                   />
-                  <span className="space-y-0.5">
-                    <span className="block text-sm text-cream/90">{param.label}</span>
-                    <span className="block text-xs text-cream/60">{param.kind.help}</span>
-                  </span>
+                  <span className="text-sm font-medium text-fg">{param.label}</span>
                 </label>
               );
             }
 
+            if (param.kind.type === "select") {
+              return (
+                <div key={param.key} className="min-w-0 space-y-2">
+                  <label htmlFor={id} className="block text-sm font-medium text-fg">
+                    {param.label}
+                  </label>
+                  <div className="relative">
+                    <select
+                      id={id}
+                      value={value as string}
+                      onChange={(e) => props.onChange(param.key, e.target.value)}
+                      style={{ colorScheme: "dark" }}
+                      className={`${CONTROL} w-full appearance-none pr-10`}
+                    >
+                      {param.kind.options.map((option) => (
+                        <option key={option.value} value={option.value} className="bg-page text-fg">
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown
+                      size={16}
+                      aria-hidden="true"
+                      className="pointer-events-none absolute right-4 top-1/2 -translate-y-1/2 text-muted"
+                    />
+                  </div>
+                </div>
+              );
+            }
+
             return (
-              <div key={param.key} className="space-y-1">
-                <label htmlFor={id} className="block text-sm text-cream/80">
+              <div key={param.key} className="col-span-2 space-y-2">
+                <label htmlFor={id} className="block text-sm font-medium text-fg">
                   {param.label}
                 </label>
 
@@ -104,30 +219,27 @@ export function ToolPage(props: Props) {
                 )}
 
                 {param.kind.type === "slider" && (
-                  <div className="space-y-2">
-                    <div className="flex items-center gap-3">
-                      <input
-                        id={id}
-                        type="range"
-                        min={param.kind.min}
-                        max={param.kind.max}
-                        step={param.kind.step}
-                        value={value as number}
-                        onChange={(e) => props.onChange(param.key, e.target.value)}
-                        className="h-2 flex-1 accent-lime"
-                      />
-                      <Input
-                        type="number"
-                        aria-label={`${param.label} value`}
-                        min={param.kind.min}
-                        max={param.kind.max}
-                        step={param.kind.step}
-                        value={value as number}
-                        onChange={(e) => props.onChange(param.key, e.target.value)}
-                        className="w-20"
-                      />
-                    </div>
-                    <p className="text-xs text-cream/60">{param.kind.help}</p>
+                  <div className="flex items-center gap-4">
+                    <input
+                      id={id}
+                      type="range"
+                      min={param.kind.min}
+                      max={param.kind.max}
+                      step={param.kind.step}
+                      value={value as number}
+                      onChange={(e) => props.onChange(param.key, e.target.value)}
+                      className="h-2 flex-1 accent-light"
+                    />
+                    <Input
+                      type="number"
+                      aria-label={`${param.label} value`}
+                      min={param.kind.min}
+                      max={param.kind.max}
+                      step={param.kind.step}
+                      value={value as number}
+                      onChange={(e) => props.onChange(param.key, e.target.value)}
+                      className="w-24 bg-light text-center font-semibold text-dark ring-0"
+                    />
                   </div>
                 )}
 
@@ -138,30 +250,8 @@ export function ToolPage(props: Props) {
                     placeholder={param.kind.placeholder}
                     value={value as string}
                     onChange={(e) => props.onChange(param.key, e.target.value)}
+                    className="h-11 rounded-xl"
                   />
-                )}
-
-                {param.kind.type === "select" && (
-                  <div className="relative">
-                    <select
-                      id={id}
-                      value={value as string}
-                      onChange={(e) => props.onChange(param.key, e.target.value)}
-                      style={{ colorScheme: "dark" }}
-                      className="h-9 w-full appearance-none rounded-lg bg-ink pl-3 pr-9 text-sm text-cream ring-1 ring-cream/15 focus:outline-none focus:ring-2 focus:ring-lime"
-                    >
-                      {param.kind.options.map((option) => (
-                        <option key={option.value} value={option.value} className="bg-ink text-cream">
-                          {option.label}
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown
-                      size={16}
-                      aria-hidden="true"
-                      className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-cream/70"
-                    />
-                  </div>
                 )}
               </div>
             );
@@ -169,20 +259,22 @@ export function ToolPage(props: Props) {
         </div>
       )}
 
-      <div className={`${SECTION} flex items-center justify-between gap-2 text-sm`}>
+      <div className={`${CARD} flex items-center justify-between gap-3`}>
         <div className="min-w-0">
-          <div className="text-cream/60">Save to</div>
-          <div className="truncate" title={outputDir ?? undefined}>
+          <p className={CAPTION}>Save to</p>
+          <p className="mt-2 truncate text-sm text-fg" title={outputDir ?? undefined}>
             {outputDir ? fileName(outputDir) : "Same folder as the input"}
-          </div>
+          </p>
         </div>
-        <div className="flex shrink-0 gap-1">
+        <div className="flex shrink-0 gap-2">
           {outputDir && (
             <Button variant="ghost" onClick={props.onResetOutput}>
-              Reset
+              Default
             </Button>
           )}
-          <Button onClick={props.onChooseOutput}>Folder</Button>
+          <Button variant="light" onClick={props.onChooseOutput}>
+            Folder
+          </Button>
         </div>
       </div>
 
@@ -192,8 +284,13 @@ export function ToolPage(props: Props) {
         </p>
       )}
 
-      <Button variant="primary" className="h-11 w-full" disabled={!ready} onClick={props.onRun}>
-        Run {op.label}
+      <Button
+        variant="primary"
+        className="h-12 w-full rounded-2xl text-base font-semibold"
+        disabled={!ready}
+        onClick={props.onRun}
+      >
+        {isTrim ? "Start" : `Run ${op.label}`}
       </Button>
 
       <JobList jobs={jobs} onCancel={props.onCancel} onDismiss={props.onDismiss} />

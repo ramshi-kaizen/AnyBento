@@ -43,7 +43,7 @@ anyhow = "1"
 tokio = { version = "1", features = ["sync"] }
 tracing = "0.1"
 # Desktop shell (Tauri 2)
-tauri = "2"
+tauri = { version = "2", features = ["protocol-asset"] }
 tauri-build = "2"
 tauri-plugin-dialog = "2"
 # Image, PDF, archives, detection, audio

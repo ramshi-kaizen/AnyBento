@@ -54,6 +54,16 @@ export function requestParams(
   return out;
 }
 
+/// Parameters to show now: those with no condition, or whose condition holds.
+export function visibleParams(
+  op: OperationDescriptor,
+  values: Record<string, ParamValue>,
+): OperationDescriptor["params"] {
+  return op.params.filter((param) => {
+    return param.visible_when.every((c) => String(values[c.key]) === c.value);
+  });
+}
+
 export function fileName(path: string): string {
   return path.split(/[\\/]/).pop() ?? path;
 }

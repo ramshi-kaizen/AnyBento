@@ -114,11 +114,22 @@ pub enum ParamKind {
     Toggle { default: bool, help: String },
 }
 
+/// Shows a parameter only when another parameter has a given value.
+#[derive(Debug, Clone, Serialize)]
+pub struct Condition {
+    pub key: String,
+    pub value: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ParamSpec {
     pub key: String,
     pub label: String,
     pub kind: ParamKind,
+    /// Shown only when every condition holds. Empty means always shown.
+    pub visible_when: Vec<Condition>,
+    /// Extra text shown under the control.
+    pub help: Option<String>,
 }
 
 /// How a tile is coloured, matching the design references.

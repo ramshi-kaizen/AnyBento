@@ -152,6 +152,8 @@ impl Operation for Archive {
             },
             params: vec![ParamSpec {
                 key: "name".into(),
+                visible_when: Vec::new(),
+                help: None,
                 label: "Archive name".into(),
                 kind: ParamKind::Text {
                     default: "archive".into(),

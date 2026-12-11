@@ -3,8 +3,8 @@
 //! encoding, cutting and joining.
 
 use anybento_core::{
-    InputSpec, JobContext, OpError, OpResult, Operation, OperationDescriptor, OperationRequest,
-    ParamKind, ParamSpec, SelectOption, Tone,
+    Condition, InputSpec, JobContext, OpError, OpResult, Operation, OperationDescriptor,
+    OperationRequest, ParamKind, ParamSpec, SelectOption, Tone,
 };
 use anybento_ffmpeg::{Args, Ffmpeg};
 use anybento_file_manager::{extension_lower, reserve_file, stem_of, validate_inputs};
@@ -36,6 +36,7 @@ pub fn operations() -> Vec<Arc<dyn Operation>> {
         Arc::new(AudioConvert),
         Arc::new(AudioTrim),
         Arc::new(AudioConcat),
+        Arc::new(AudioCompress),
     ]
 }
 
@@ -50,6 +51,8 @@ fn audio_input(multiple: bool) -> InputSpec {
 fn format_param() -> ParamSpec {
     ParamSpec {
         key: "format".into(),
+        visible_when: Vec::new(),
+        help: None,
         label: "Output format".into(),
         kind: ParamKind::Select {
             default: "mp3".into(),
@@ -172,6 +175,8 @@ fn effect_filters(req: &OperationRequest, duration: Option<f64>) -> OpResult<Vec
 fn toggle(key: &str, label: &str, help: &str) -> ParamSpec {
     ParamSpec {
         key: key.into(),
+        visible_when: Vec::new(),
+        help: None,
         label: label.into(),
         kind: ParamKind::Toggle {
             default: false,
@@ -182,33 +187,21 @@ fn toggle(key: &str, label: &str, help: &str) -> ParamSpec {
 
 /// Options for Audio Convert, in the order of the design reference.
 fn convert_params() -> Vec<ParamSpec> {
-    let codecs = [
-        ("auto", "Auto"),
-        ("pcm_s24le", "PCM_S24LE (24 bit, Uncompressed)"),
-        ("pcm_s16le", "PCM_S16LE (16 bit, Uncompressed)"),
-        ("pcm_s32le", "PCM_S32LE (32 bit, Uncompressed)"),
-        ("ac3", "AC3 (Dolby Digital)"),
-        ("mp3", "MP3"),
-        ("copy", "Copy"),
-    ];
-    vec![
-        format_param(),
-        ParamSpec {
-            key: "codec".into(),
-            label: "Audio Codec".into(),
-            kind: ParamKind::Select {
-                default: "auto".into(),
-                options: codecs
-                    .iter()
-                    .map(|(value, label)| SelectOption {
-                        value: (*value).into(),
-                        label: (*label).into(),
-                    })
-                    .collect(),
-            },
-        },
+    let mut params = vec![format_param()];
+    // Only formats with more than one valid codec get a codec dropdown. Each one
+    // is shown only for its own format, so the user never sees a codec that
+    // cannot be written.
+    for (format, _) in OUTPUT_FORMATS {
+        let choices = codecs_for(format);
+        if choices.len() > 1 {
+            params.push(codec_param(format, choices));
+        }
+    }
+    params.extend([
         ParamSpec {
             key: "volume".into(),
+            visible_when: Vec::new(),
+            help: None,
             label: "Adjust Volume".into(),
             kind: ParamKind::Slider {
                 default: 100.0,
@@ -221,7 +214,57 @@ fn convert_params() -> Vec<ParamSpec> {
         toggle("fade_in", "Fade In Audio", "Fades the audio in at the start of the output."),
         toggle("fade_out", "Fade Out Audio", "Fades the audio out at the end of the output."),
         toggle("reverse", "Reverse Audio", "Enable if you want to reverse audio stream."),
-    ]
+    ]);
+    params
+}
+
+/// The codec choices each output format can hold. "auto" always works.
+/// Anything else is refused before FFmpeg runs, so the dropdown only shows these.
+fn codecs_for(format: &str) -> &'static [&'static str] {
+    match format {
+        "aiff" => &["auto", "pcm_s16le"],
+        "mp3" => &["auto", "mp3"],
+        "wav" => &["auto", "pcm_s16le", "pcm_s24le", "pcm_s32le", "ac3", "mp3", "copy"],
+        "wma" => &["auto", "pcm_s16le", "pcm_s24le", "pcm_s32le", "ac3", "mp3"],
+        _ => &["auto"],
+    }
+}
+
+/// The label shown for a codec choice in the dropdown.
+fn codec_label(choice: &str) -> &'static str {
+    match choice {
+        "auto" => "Auto",
+        "pcm_s24le" => "PCM_S24LE (24 bit, Uncompressed)",
+        "pcm_s16le" => "PCM_S16LE (16 bit, Uncompressed)",
+        "pcm_s32le" => "PCM_S32LE (32 bit, Uncompressed)",
+        "ac3" => "AC3 (Dolby Digital)",
+        "mp3" => "MP3",
+        "copy" => "Copy",
+        _ => "Unknown",
+    }
+}
+
+/// The codec dropdown for one format. It is shown only when that format is chosen.
+fn codec_param(format: &str, choices: &[&str]) -> ParamSpec {
+    ParamSpec {
+        key: "codec".into(),
+        visible_when: vec![Condition {
+            key: "format".into(),
+            value: format.into(),
+        }],
+        help: None,
+        label: "Audio Codec".into(),
+        kind: ParamKind::Select {
+            default: "auto".into(),
+            options: choices
+                .iter()
+                .map(|value| SelectOption {
+                    value: (*value).into(),
+                    label: codec_label(value).into(),
+                })
+                .collect(),
+        },
+    }
 }
 
 /// Parses `SS`, `SS.mmm`, `MM:SS` or `HH:MM:SS` into seconds.
@@ -295,6 +338,14 @@ impl Operation for AudioConvert {
         let format = req.text("format", "mp3");
         let target = output_target(&format)?;
         let codec = req.text("codec", "auto");
+        if !codecs_for(&format).contains(&codec.as_str()) {
+            return Err(OpError::InvalidInput(format!(
+                "{} cannot be written with the {} codec; choose Auto or another codec for {}",
+                format.to_uppercase(),
+                codec,
+                format.to_uppercase()
+            )));
+        }
         let ff = Ffmpeg::locate()?;
         let duration = duration_of(&ff, input)?;
         let filters = effect_filters(req, duration)?;
@@ -337,6 +388,8 @@ impl Operation for AudioTrim {
             params: vec![
                 ParamSpec {
                     key: "start".into(),
+                    visible_when: Vec::new(),
+                    help: None,
                     label: "Start".into(),
                     kind: ParamKind::Text {
                         default: "00:00:00".into(),
@@ -345,6 +398,8 @@ impl Operation for AudioTrim {
                 },
                 ParamSpec {
                     key: "end".into(),
+                    visible_when: Vec::new(),
+                    help: None,
                     label: "End (empty = end of file)".into(),
                     kind: ParamKind::Text {
                         default: String::new(),
@@ -403,11 +458,40 @@ impl Operation for AudioTrim {
 
 struct AudioConcat;
 
+/// A part of one input file to keep, in seconds.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+struct Segment {
+    start: f64,
+    end: f64,
+}
+
+/// Reads the per-file selections sent by the UI: a JSON array with one entry per
+/// file, where `null` means the whole file. Empty text means every file is whole.
+fn parse_segments(text: &str, count: usize) -> OpResult<Vec<Option<Segment>>> {
+    if text.trim().is_empty() {
+        return Ok(vec![None; count]);
+    }
+    let parsed: Vec<Option<Segment>> = serde_json::from_str(text)
+        .map_err(|e| OpError::InvalidInput(format!("bad selection data: {e}")))?;
+    if parsed.len() != count {
+        return Err(OpError::InvalidInput(
+            "the selections do not match the files".into(),
+        ));
+    }
+    Ok(parsed)
+}
+
+/// What to cut from one file: the start and length in seconds, or the whole file.
+struct Part {
+    start: Option<f64>,
+    length: Option<f64>,
+}
+
 impl Operation for AudioConcat {
     fn descriptor(&self) -> OperationDescriptor {
         OperationDescriptor {
             id: "audio.concat".into(),
-            label: "Concat".into(),
+            label: "Merge".into(),
             group: "Audio".into(),
             icon: "link".into(),
             tone: Tone::Neutral,
@@ -420,28 +504,56 @@ impl Operation for AudioConcat {
         validate_inputs(&req.inputs, AUDIO_EXTENSIONS, Some("audio/"))?;
         if req.inputs.len() < 2 {
             return Err(OpError::InvalidInput(
-                "choose at least two files to join".into(),
+                "choose at least two files to merge".into(),
             ));
         }
+        let segments = parse_segments(&req.text("ranges", ""), req.inputs.len())?;
         let first = &req.inputs[0];
         let format = req.text("format", "mp3");
         let target = output_target(&format)?;
         let ff = Ffmpeg::locate()?;
         ensure_encoder(&ff, target.encoder)?;
 
-        let mut total = 0.0;
-        for path in &req.inputs {
-            total += duration_of(&ff, path)?.unwrap_or(0.0);
+        let mut parts = Vec::with_capacity(req.inputs.len());
+        for (path, segment) in req.inputs.iter().zip(segments) {
+            let duration = duration_of(&ff, path)?;
+            let part = match segment {
+                None => Part {
+                    start: None,
+                    length: duration,
+                },
+                Some(seg) => {
+                    let end = duration.map_or(seg.end, |d| seg.end.min(d));
+                    if seg.start < 0.0 || end <= seg.start {
+                        return Err(OpError::InvalidInput(format!(
+                            "the selection in {} is empty",
+                            path.display()
+                        )));
+                    }
+                    Part {
+                        start: Some(seg.start),
+                        length: Some(end - seg.start),
+                    }
+                }
+            };
+            parts.push(part);
         }
+        let total: Option<f64> = parts.iter().map(|p| p.length).sum();
+
         let out = reserve_file(
             &req.output_folder_for(first),
             &stem_of(first),
-            &format!("concat-{format}"),
+            &format!("merged-{format}"),
             target.extension,
         )?;
 
         let mut args = Args::new();
-        for path in &req.inputs {
+        for (path, part) in req.inputs.iter().zip(&parts) {
+            if let (Some(start), Some(length)) = (part.start, part.length) {
+                args = args
+                    .pair("-ss", format!("{start:.3}"))
+                    .pair("-t", format!("{length:.3}"));
+            }
             args = args.pair("-i", path);
         }
         let mut filter = String::new();
@@ -454,8 +566,401 @@ impl Operation for AudioConcat {
             .pair("-map", "[out]")
             .extend(target.args)
             .arg(out.path());
-        let duration = (total > 0.0).then_some(total);
-        ff.run_job(ctx, args, duration, "concat", (5.0, 100.0))?;
+        ff.run_job(ctx, args, total, "merge", (5.0, 100.0))?;
         Ok(vec![out.commit()])
     }
+}
+
+// ----------------------------------------------------------- audio.compress
+
+/// MP3 bitrates (kbps) that the LAME encoder produces, lowest to highest.
+const MP3_BITRATES: &[u32] = &[
+    8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+];
+
+/// The largest MP3 bitrate that does not exceed `kbps`. Below 8 kbps the lowest
+/// bitrate is returned, and above 320 kbps the highest.
+pub fn mp3_bitrate_at_most(kbps: f64) -> u32 {
+    MP3_BITRATES
+        .iter()
+        .rev()
+        .copied()
+        .find(|bitrate| f64::from(*bitrate) <= kbps)
+        .unwrap_or(MP3_BITRATES[0])
+}
+
+/// FLAC compression level for each WAV compression setting.
+fn flac_level(level: &str) -> OpResult<u8> {
+    match level {
+        "low" => Ok(0),
+        "medium" => Ok(5),
+        "strong" => Ok(12),
+        other => Err(OpError::InvalidInput(format!(
+            "unsupported compression level: {other}"
+        ))),
+    }
+}
+
+fn compressor_params() -> Vec<ParamSpec> {
+    let mp3 = |extra: Option<(&str, &str)>| {
+        let mut conditions = vec![Condition {
+            key: "input_type".into(),
+            value: "mp3".into(),
+        }];
+        if let Some((key, value)) = extra {
+            conditions.push(Condition {
+                key: key.into(),
+                value: value.into(),
+            });
+        }
+        conditions
+    };
+    let select = |value: &str, label: &str| SelectOption {
+        value: value.into(),
+        label: label.into(),
+    };
+    vec![
+        ParamSpec {
+            key: "input_type".into(),
+            label: "File type".into(),
+            kind: ParamKind::Select {
+                default: "mp3".into(),
+                options: vec![select("mp3", "MP3"), select("wav", "WAV")],
+            },
+            visible_when: Vec::new(),
+            help: None,
+        },
+        ParamSpec {
+            key: "method".into(),
+            label: "Compression Method".into(),
+            kind: ParamKind::Select {
+                default: "percentage".into(),
+                options: vec![
+                    select("percentage", "Target file size (percentage)"),
+                    select("size_mb", "Target file size (MB)"),
+                    select("quality", "Target audio quality"),
+                ],
+            },
+            visible_when: mp3(None),
+            help: Some("Choose \"Target file size\" to get an exact output file size. Choose \"Target audio quality\" when quality is of importance.".into()),
+        },
+        ParamSpec {
+            key: "percentage".into(),
+            label: "Enter Target Size Percentage".into(),
+            kind: ParamKind::Slider {
+                default: 40.0,
+                min: 0.0,
+                max: 100.0,
+                step: 1.0,
+                help: "Select a target file size as a percentage (0 - 100%) of the original. Smaller values compress more. For example, a 10Mb file would become 4Mb if you select 40%.".into(),
+            },
+            visible_when: mp3(Some(("method", "percentage"))),
+            help: None,
+        },
+        ParamSpec {
+            key: "size_mb".into(),
+            label: "Target Size (MB)".into(),
+            kind: ParamKind::Text {
+                default: String::new(),
+                placeholder: String::new(),
+            },
+            visible_when: mp3(Some(("method", "size_mb"))),
+            help: Some("Enter desired audio file size in MB (Megabytes), maximum 10240MB(10GB).".into()),
+        },
+        ParamSpec {
+            key: "quality".into(),
+            label: "Select Quality".into(),
+            kind: ParamKind::Select {
+                default: "medium".into(),
+                options: vec![
+                    select("high", "High quality (large file size)"),
+                    select("medium", "Medium quality (average file size)"),
+                    select("low", "Low quality (small file size)"),
+                ],
+            },
+            visible_when: mp3(Some(("method", "quality"))),
+            help: None,
+        },
+        ParamSpec {
+            key: "level".into(),
+            label: "Compression level".into(),
+            kind: ParamKind::Select {
+                default: "medium".into(),
+                options: vec![
+                    select("low", "Low (large file size)"),
+                    select("medium", "Medium (average file size)"),
+                    select("strong", "Strong (small file size)"),
+                ],
+            },
+            visible_when: vec![Condition {
+                key: "input_type".into(),
+                value: "wav".into(),
+            }],
+            help: None,
+        },
+    ]
+}
+
+struct AudioCompress;
+
+impl Operation for AudioCompress {
+    fn descriptor(&self) -> OperationDescriptor {
+        OperationDescriptor {
+            id: "audio.compress".into(),
+            label: "Compressor".into(),
+            group: "Audio".into(),
+            icon: "minimize-2".into(),
+            tone: Tone::Accent,
+            input: InputSpec {
+                label: "Audio file".into(),
+                extensions: vec!["mp3".into(), "wav".into()],
+                multiple: false,
+            },
+            params: compressor_params(),
+        }
+    }
+
+    fn run(&self, req: &OperationRequest, ctx: &JobContext) -> OpResult<Vec<PathBuf>> {
+        let input = req.single_input()?;
+        match req.text("input_type", "mp3").as_str() {
+            "mp3" => compress_mp3(req, input, ctx),
+            "wav" => compress_wav(req, input, ctx),
+            other => Err(OpError::InvalidInput(format!(
+                "unsupported file type: {other}"
+            ))),
+        }
+    }
+}
+
+/// Largest MP3 bitrate for a target size: the file should not be bigger than `target_bytes`.
+/// Returns the encoder arguments and a note about any limit that was hit.
+fn cbr_args(target_bytes: f64, duration: f64, describe: &str) -> (Args, String) {
+    let wanted_kbps = target_bytes * 8.0 / duration / 1000.0;
+    let bitrate = mp3_bitrate_at_most(wanted_kbps);
+    let note = if wanted_kbps > 320.0 {
+        "The target is above MP3's 320 kbps maximum, so the output is 320 kbps".to_string()
+    } else if wanted_kbps < 8.0 {
+        "The target is below MP3's 8 kbps minimum, so the output is 8 kbps".to_string()
+    } else {
+        format!("Encoding at {bitrate} kbps for {describe}")
+    };
+    let args = Args::new()
+        .pair("-c:a", "libmp3lame")
+        .pair("-b:a", format!("{bitrate}k"));
+    (args, note)
+}
+
+/// Largest size the MB field accepts.
+const MAX_TARGET_MB: f64 = 10_240.0;
+
+/// MP3: encodes to one of three targets: a share of the original size, an
+/// exact size in MB, or an audio quality level.
+fn compress_mp3(req: &OperationRequest, input: &Path, ctx: &JobContext) -> OpResult<Vec<PathBuf>> {
+    validate_inputs(&req.inputs, &["mp3"], Some("audio/"))?;
+    let method = req.text("method", "percentage");
+    let ff = Ffmpeg::locate()?;
+    ensure_encoder(&ff, "libmp3lame")?;
+    let duration = duration_of(&ff, input)?
+        .ok_or_else(|| OpError::InvalidInput("cannot read the length of this file".into()))?;
+    let size = std::fs::metadata(input)?.len() as f64;
+
+    let (codec, note) = match method.as_str() {
+        "percentage" => {
+            let percent = req.number("percentage", 40.0).clamp(0.0, 100.0);
+            let describe = format!("{percent:.0}% of {:.1} MB", size / 1_000_000.0);
+            cbr_args(size * percent / 100.0, duration, &describe)
+        }
+        "size_mb" => {
+            let text = req.text("size_mb", "");
+            if text.is_empty() {
+                return Err(OpError::InvalidInput("enter the target size in MB".into()));
+            }
+            let mb: f64 = text
+                .parse()
+                .map_err(|_| OpError::InvalidInput(format!("'{text}' is not a size in MB")))?;
+            if !(mb > 0.0 && mb <= MAX_TARGET_MB) {
+                return Err(OpError::InvalidInput(format!(
+                    "the target size must be between 0 and {MAX_TARGET_MB:.0} MB"
+                )));
+            }
+            cbr_args(mb * 1_000_000.0, duration, &format!("a {mb} MB target"))
+        }
+        "quality" => {
+            // LAME variable bitrate: lower -q:a numbers mean higher quality.
+            let (vbr, label) = match req.text("quality", "medium").as_str() {
+                "high" => (0, "high quality"),
+                "medium" => (2, "medium quality"),
+                "low" => (5, "low quality"),
+                other => {
+                    return Err(OpError::InvalidInput(format!(
+                        "unsupported quality: {other}"
+                    )))
+                }
+            };
+            (
+                Args::new()
+                    .pair("-c:a", "libmp3lame")
+                    .pair("-q:a", vbr.to_string()),
+                format!("Variable bitrate at {label}"),
+            )
+        }
+        other => {
+            return Err(OpError::InvalidInput(format!(
+                "unsupported compression method: {other}"
+            )))
+        }
+    };
+    ctx.report(0.0, "plan", note);
+
+    let out = reserve_file(
+        &req.output_folder_for(input),
+        &stem_of(input),
+        "compressed",
+        "mp3",
+    )?;
+    let args = Args::new()
+        .pair("-i", input)
+        .arg("-vn")
+        .extend(codec)
+        .arg(out.path());
+    ff.run_job(ctx, args, Some(duration), "encode", (5.0, 100.0))?;
+    Ok(vec![out.commit()])
+}
+
+/// WAV: WAV is uncompressed, so the output is FLAC (lossless) at the chosen level.
+fn compress_wav(req: &OperationRequest, input: &Path, ctx: &JobContext) -> OpResult<Vec<PathBuf>> {
+    validate_inputs(&req.inputs, &["wav"], Some("audio/"))?;
+    let level = flac_level(&req.text("level", "medium"))?;
+    let ff = Ffmpeg::locate()?;
+    ensure_encoder(&ff, "flac")?;
+    let duration = duration_of(&ff, input)?;
+    let out = reserve_file(
+        &req.output_folder_for(input),
+        &stem_of(input),
+        "compressed",
+        "flac",
+    )?;
+    let args = Args::new()
+        .pair("-i", input)
+        .arg("-vn")
+        .pair("-c:a", "flac")
+        .pair("-compression_level", level.to_string())
+        .arg(out.path());
+    ff.run_job(ctx, args, duration, "encode", (5.0, 100.0))?;
+    Ok(vec![out.commit()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{flac_level, mp3_bitrate_at_most};
+
+    #[test]
+    fn mp3_bitrate_never_exceeds_the_wanted_rate() {
+        assert_eq!(mp3_bitrate_at_most(130.0), 128);
+        assert_eq!(mp3_bitrate_at_most(128.0), 128);
+        assert_eq!(mp3_bitrate_at_most(500.0), 320);
+        assert_eq!(mp3_bitrate_at_most(3.0), 8);
+    }
+
+    #[test]
+    fn wav_levels_map_to_flac_levels() {
+        assert_eq!(flac_level("low").unwrap(), 0);
+        assert_eq!(flac_level("strong").unwrap(), 12);
+        assert!(flac_level("max").is_err());
+    }
+}
+
+// ------------------------------------------------------------- waveform
+
+/// Peak levels of an audio file, for drawing and selecting a trim range.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Waveform {
+    /// Length in seconds (0 when unknown).
+    pub duration: f64,
+    /// `bins` peak levels from 0.0 to 1.0.
+    pub peaks: Vec<f32>,
+}
+
+/// Decodes an audio file with Symphonia and returns its peak levels in `bins` buckets.
+pub fn waveform(path: &Path, bins: usize) -> OpResult<Waveform> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::DecoderOptions;
+    use symphonia::core::errors::Error as SymphoniaError;
+
+    let bins = bins.max(1);
+    let file = File::open(path)?;
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension() {
+        hint.with_extension(&ext.to_string_lossy());
+    }
+    let mut format = symphonia::default::get_probe()
+        .format(
+            &hint,
+            stream,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| OpError::InvalidInput(format!("cannot read {}: {e}", path.display())))?
+        .format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| OpError::InvalidInput("the file has no audio track".into()))?;
+    let track_id = track.id;
+    let params = track.codec_params.clone();
+    let rate = f64::from(params.sample_rate.unwrap_or(0));
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&params, &DecoderOptions::default())
+        .map_err(|e| OpError::InvalidInput(format!("cannot decode the audio: {e}")))?;
+
+    // One peak per decoded packet, then grouped into the requested buckets.
+    let mut packet_peaks: Vec<f32> = Vec::new();
+    let mut frames: u64 = 0;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break
+            }
+            Err(SymphoniaError::ResetRequired) => break,
+            Err(e) => return Err(OpError::Engine(format!("cannot read the audio: {e}"))),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(e) => return Err(OpError::Engine(format!("cannot decode the audio: {e}"))),
+        };
+        let spec = *decoded.spec();
+        let channels = spec.channels.count().max(1);
+        let mut buffer = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        buffer.copy_interleaved_ref(decoded);
+        let samples = buffer.samples();
+        frames += (samples.len() / channels) as u64;
+        packet_peaks.push(samples.iter().fold(0.0f32, |m, v| m.max(v.abs())));
+    }
+
+    let duration = if rate > 0.0 {
+        frames as f64 / rate
+    } else {
+        0.0
+    };
+    let n = packet_peaks.len();
+    let mut peaks = vec![0.0f32; bins];
+    if n > 0 {
+        for (bin, peak) in peaks.iter_mut().enumerate() {
+            let start = bin * n / bins;
+            let end = ((bin + 1) * n / bins).max(start + 1).min(n);
+            *peak = packet_peaks[start..end].iter().copied().fold(0.0, f32::max);
+        }
+    }
+    let top = peaks.iter().copied().fold(0.0f32, f32::max);
+    if top > 0.0 {
+        for peak in &mut peaks {
+            *peak /= top;
+        }
+    }
+    Ok(Waveform { duration, peaks })
 }

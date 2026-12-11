@@ -9,6 +9,7 @@ import {
   Image as ImageIcon,
   Link,
   Maximize2,
+  Minimize2,
   PlayCircle,
   RefreshCw,
   Scissors,
@@ -19,6 +20,7 @@ import {
 const ICONS: Record<string, LucideIcon> = {
   "refresh-cw": RefreshCw,
   "maximize-2": Maximize2,
+  "minimize-2": Minimize2,
   frame: Frame,
   image: ImageIcon,
   "play-circle": PlayCircle,
