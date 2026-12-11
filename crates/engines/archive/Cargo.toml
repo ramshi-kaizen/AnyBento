@@ -1,0 +1,11 @@
+[package]
+name = "anybento-engine-archive"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anybento-core.workspace = true
+anybento-file-manager.workspace = true
+tar.workspace = true
+zip.workspace = true
+zstd.workspace = true

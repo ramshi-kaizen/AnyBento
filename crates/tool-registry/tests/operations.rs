@@ -1,0 +1,579 @@
+//! Runs every operation through the registry on real sample files.
+//! FFmpeg-based tests are skipped with a message when FFmpeg is not installed.
+
+use anybento_core::{CancelToken, JobContext, OperationRequest, Progress};
+use anybento_file_manager::TempWorkspace;
+use anybento_tool_registry::default_registry;
+use image::{Rgb, RgbImage};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+fn ffmpeg_available() -> bool {
+    let ok = Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        eprintln!("skipping: ffmpeg is not installed");
+    }
+    ok
+}
+
+fn ffmpeg(args: &[&str]) {
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(args)
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success(), "ffmpeg failed to create sample {args:?}");
+}
+
+/// Creates small sample media in `dir`.
+fn make_media(dir: &Path) {
+    let mp4 = dir.join("sample.mp4");
+    let mov = dir.join("sample.mov");
+    let video = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=duration=2:size=320x240:rate=10",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=duration=2",
+    ];
+    for target in [&mp4, &mov] {
+        let mut args: Vec<&str> = video.to_vec();
+        args.extend([
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ]);
+        args.push(target.to_str().unwrap());
+        ffmpeg(&args);
+    }
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=duration=1:size=160x120:rate=8",
+        dir.join("sample.gif").to_str().unwrap(),
+    ]);
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=duration=2",
+        dir.join("sample.wav").to_str().unwrap(),
+    ]);
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=880:duration=1",
+        dir.join("sample2.wav").to_str().unwrap(),
+    ]);
+}
+
+/// Creates a small gradient image as PNG and JPEG.
+fn make_images(dir: &Path) {
+    let img = RgbImage::from_fn(120, 80, |x, y| Rgb([(x * 2) as u8, (y * 3) as u8, 128]));
+    img.save(dir.join("sample.png")).unwrap();
+    img.save(dir.join("sample.jpg")).unwrap();
+    img.save(dir.join("sample2.png")).unwrap();
+}
+
+fn request(inputs: &[PathBuf], output_dir: &Path, params: Value) -> OperationRequest {
+    OperationRequest {
+        inputs: inputs.to_vec(),
+        output_dir: Some(output_dir.to_path_buf()),
+        params: params.as_object().cloned().unwrap_or_default(),
+    }
+}
+
+/// Runs an operation and checks that every output exists and is not empty.
+fn run(id: &str, req: OperationRequest) -> Vec<PathBuf> {
+    let registry = default_registry();
+    let operation = registry
+        .get(id)
+        .unwrap_or_else(|| panic!("{id} is not registered"));
+    let ctx = JobContext::new(CancelToken::new(), Arc::new(|_: Progress| {}));
+    let outputs = operation
+        .run(&req, &ctx)
+        .unwrap_or_else(|e| panic!("{id} failed: {e}"));
+    assert!(!outputs.is_empty(), "{id} produced no outputs");
+    for output in &outputs {
+        if output.is_dir() {
+            continue;
+        }
+        let size = fs::metadata(output)
+            .unwrap_or_else(|_| panic!("{id} did not write {}", output.display()))
+            .len();
+        assert!(size > 0, "{id} wrote an empty file: {}", output.display());
+    }
+    outputs
+}
+
+fn ext_of(path: &Path) -> String {
+    path.extension().unwrap().to_string_lossy().into_owned()
+}
+
+#[test]
+fn registry_holds_the_nineteen_operations_once_each() {
+    let registry = default_registry();
+    let descriptors = registry.descriptors();
+    assert_eq!(descriptors.len(), 19);
+    let ids: HashSet<_> = descriptors.iter().map(|d| d.id.clone()).collect();
+    assert_eq!(ids.len(), 19, "operation ids must be unique");
+
+    let mut per_group = std::collections::BTreeMap::new();
+    for d in &descriptors {
+        *per_group.entry(d.group.as_str()).or_insert(0) += 1;
+    }
+    assert_eq!(per_group["Video"], 5);
+    assert_eq!(per_group["Audio"], 3);
+    assert_eq!(per_group["PDF"], 1);
+    assert_eq!(per_group["Archive"], 2);
+    assert_eq!(per_group["Photo"], 4);
+    assert_eq!(per_group["GIF"], 4);
+}
+
+#[test]
+fn video_convert_to_mp4() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let out = run(
+        "video.convert_mp4",
+        request(&[ws.path().join("sample.mov")], ws.path(), json!({})),
+    );
+    assert_eq!(ext_of(&out[0]), "mp4");
+}
+
+#[test]
+fn video_compress() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    run(
+        "video.compress",
+        request(
+            &[ws.path().join("sample.mp4")],
+            ws.path(),
+            json!({ "crf": 30 }),
+        ),
+    );
+}
+
+#[test]
+fn video_compress_to_fixed_size_targets_the_size() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let out = run(
+        "video.compress_fixed",
+        request(
+            &[ws.path().join("sample.mp4")],
+            ws.path(),
+            json!({ "target_mb": 1 }),
+        ),
+    );
+    let size = fs::metadata(&out[0]).unwrap().len();
+    assert!(size < 1_500_000, "expected about 1 MB, got {size} bytes");
+}
+
+#[test]
+fn video_extract_photo() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let out = run(
+        "video.extract_photo",
+        request(
+            &[ws.path().join("sample.mp4")],
+            ws.path(),
+            json!({ "time": 0.5 }),
+        ),
+    );
+    assert_eq!(ext_of(&out[0]), "png");
+}
+
+#[test]
+fn video_extract_audio() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    run(
+        "video.extract_audio",
+        request(&[ws.path().join("sample.mp4")], ws.path(), json!({})),
+    );
+}
+
+#[test]
+fn gif_video_to_gif() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let out = run(
+        "gif.video_to_gif",
+        request(
+            &[ws.path().join("sample.mp4")],
+            ws.path(),
+            json!({ "fps": 5, "width": 160 }),
+        ),
+    );
+    assert_eq!(ext_of(&out[0]), "gif");
+}
+
+#[test]
+fn gif_live_photo_to_gif() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    run(
+        "gif.live_to_gif",
+        request(&[ws.path().join("sample.mov")], ws.path(), json!({})),
+    );
+}
+
+#[test]
+fn gif_to_mp4() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let out = run(
+        "gif.to_mp4",
+        request(&[ws.path().join("sample.gif")], ws.path(), json!({})),
+    );
+    assert_eq!(ext_of(&out[0]), "mp4");
+}
+
+#[test]
+fn photo_live_photo_to_mp4() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    run(
+        "photo.live_to_mp4",
+        request(&[ws.path().join("sample.mov")], ws.path(), json!({})),
+    );
+}
+
+#[test]
+fn photo_convert() {
+    let ws = TempWorkspace::new().unwrap();
+    make_images(ws.path());
+    let out = run(
+        "photo.convert",
+        request(
+            &[ws.path().join("sample.png")],
+            ws.path(),
+            json!({ "format": "jpg" }),
+        ),
+    );
+    assert_eq!(ext_of(&out[0]), "jpg");
+}
+
+#[test]
+fn photo_compress_and_scale() {
+    let ws = TempWorkspace::new().unwrap();
+    make_images(ws.path());
+    let out = run(
+        "photo.compress_scale",
+        request(
+            &[ws.path().join("sample.jpg")],
+            ws.path(),
+            json!({ "scale": 50, "quality": 70 }),
+        ),
+    );
+    let (w, h) = image::image_dimensions(&out[0]).unwrap();
+    assert_eq!((w, h), (60, 40));
+}
+
+#[test]
+fn photo_resize_to_fixed_size() {
+    let ws = TempWorkspace::new().unwrap();
+    make_images(ws.path());
+    let out = run(
+        "photo.resize_fixed",
+        request(
+            &[ws.path().join("sample.png")],
+            ws.path(),
+            json!({ "width": 100, "height": 100 }),
+        ),
+    );
+    assert_eq!(image::image_dimensions(&out[0]).unwrap(), (100, 100));
+}
+
+#[test]
+fn gif_extract_photo() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let out = run(
+        "gif.extract_photo",
+        request(
+            &[ws.path().join("sample.gif")],
+            ws.path(),
+            json!({ "frame": 2 }),
+        ),
+    );
+    assert_eq!(ext_of(&out[0]), "png");
+}
+
+#[test]
+fn audio_convert() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let out = run(
+        "audio.convert",
+        request(
+            &[ws.path().join("sample.wav")],
+            ws.path(),
+            json!({ "format": "mp3" }),
+        ),
+    );
+    assert_eq!(ext_of(&out[0]), "mp3");
+}
+
+#[test]
+fn audio_trim() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let out = run(
+        "audio.trim",
+        request(
+            &[ws.path().join("sample.wav")],
+            ws.path(),
+            json!({ "start": "0.2", "end": "00:00:01" }),
+        ),
+    );
+    assert_eq!(ext_of(&out[0]), "wav");
+}
+
+#[test]
+fn audio_concat() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let inputs = [ws.path().join("sample.wav"), ws.path().join("sample2.wav")];
+    let out = run(
+        "audio.concat",
+        request(&inputs, ws.path(), json!({ "format": "wav" })),
+    );
+    assert_eq!(ext_of(&out[0]), "wav");
+}
+
+#[test]
+fn pdf_from_images_makes_one_page_per_image() {
+    let ws = TempWorkspace::new().unwrap();
+    make_images(ws.path());
+    let inputs = [ws.path().join("sample.png"), ws.path().join("sample.jpg")];
+    let out = run("pdf.from_images", request(&inputs, ws.path(), json!({})));
+    let doc = lopdf::Document::load(&out[0]).expect("output is a readable PDF");
+    assert_eq!(doc.get_pages().len(), 2);
+}
+
+#[test]
+fn archive_archive_then_unzip_round_trip() {
+    let ws = TempWorkspace::new().unwrap();
+    make_images(ws.path());
+    let inputs = [ws.path().join("sample.png"), ws.path().join("sample.jpg")];
+    let zip_out = run(
+        "archive.archive",
+        request(&inputs, ws.path(), json!({ "name": "bundle" })),
+    );
+    assert_eq!(zip_out[0].file_name().unwrap(), "bundle.zip");
+
+    let extracted = run("archive.unzip", request(&zip_out, ws.path(), json!({})));
+    assert!(extracted[0].join("sample.png").is_file());
+    assert!(extracted[0].join("sample.jpg").is_file());
+}
+
+#[test]
+fn archive_unzip_tar_zstd() {
+    let ws = TempWorkspace::new().unwrap();
+    make_images(ws.path());
+    let archive_path = ws.path().join("bundle.tar.zst");
+    {
+        let encoder =
+            zstd::stream::write::Encoder::new(File::create(&archive_path).unwrap(), 3).unwrap();
+        let mut builder = tar::Builder::new(encoder);
+        builder
+            .append_path_with_name(ws.path().join("sample.png"), "inner/sample.png")
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+    let extracted = run(
+        "archive.unzip",
+        request(&[archive_path], ws.path(), json!({})),
+    );
+    assert!(extracted[0].join("inner").join("sample.png").is_file());
+}
+
+#[test]
+fn archive_unzip_refuses_paths_that_escape_the_folder() {
+    let ws = TempWorkspace::new().unwrap();
+    let archive_path = ws.path().join("evil.zip");
+    {
+        let mut writer = zip::ZipWriter::new(File::create(&archive_path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        writer.start_file("../escaped.txt", options).unwrap();
+        std::io::Write::write_all(&mut writer, b"nope").unwrap();
+        writer.finish().unwrap();
+    }
+    let registry = default_registry();
+    let op = registry.get("archive.unzip").unwrap();
+    let ctx = JobContext::new(CancelToken::new(), Arc::new(|_: Progress| {}));
+    let req = request(&[archive_path], ws.path(), json!({}));
+    assert!(op.run(&req, &ctx).is_err(), "unsafe entry must be refused");
+    assert!(!ws.path().parent().unwrap().join("escaped.txt").exists());
+    assert!(!ws.path().join("escaped.txt").exists());
+}
+
+#[test]
+fn outputs_never_overwrite_existing_files() {
+    let ws = TempWorkspace::new().unwrap();
+    make_images(ws.path());
+    let first = run(
+        "photo.convert",
+        request(
+            &[ws.path().join("sample.png")],
+            ws.path(),
+            json!({ "format": "jpg" }),
+        ),
+    );
+    let second = run(
+        "photo.convert",
+        request(
+            &[ws.path().join("sample.png")],
+            ws.path(),
+            json!({ "format": "jpg" }),
+        ),
+    );
+    assert_ne!(first[0], second[0]);
+    assert!(first[0].is_file() && second[0].is_file());
+}
+
+#[test]
+fn audio_convert_every_offered_format() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let formats = [
+        ("aac", "aac"),
+        ("aiff", "aiff"),
+        ("alac", "m4a"),
+        ("amr", "amr"),
+        ("flac", "flac"),
+        ("m4a", "m4a"),
+        ("mp3", "mp3"),
+        ("ogg", "ogg"),
+        ("wav", "wav"),
+        ("wma", "wma"),
+    ];
+    for (format, ext) in formats {
+        let registry = default_registry();
+        let op = registry.get("audio.convert").unwrap();
+        let ctx = JobContext::new(CancelToken::new(), Arc::new(|_: Progress| {}));
+        let req = request(
+            &[ws.path().join("sample.wav")],
+            ws.path(),
+            json!({ "format": format }),
+        );
+        match op.run(&req, &ctx) {
+            Ok(out) => assert_eq!(ext_of(&out[0]), ext, "wrong extension for {format}"),
+            // AMR-NB needs an FFmpeg built with libopencore-amrnb; the app must say so clearly.
+            Err(e) => {
+                let message = e.to_string();
+                assert!(
+                    format == "amr" && message.contains("libopencore_amrnb"),
+                    "{format} failed: {message}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn audio_convert_with_volume_fades_and_reverse() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let out = run(
+        "audio.convert",
+        request(
+            &[ws.path().join("sample.wav")],
+            ws.path(),
+            json!({
+                "format": "wav",
+                "codec": "pcm_s24le",
+                "volume": 50,
+                "fade_in": true,
+                "fade_out": true,
+                "reverse": true
+            }),
+        ),
+    );
+    assert_eq!(ext_of(&out[0]), "wav");
+}
+
+#[test]
+fn audio_convert_copy_refuses_effects() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let registry = default_registry();
+    let op = registry.get("audio.convert").unwrap();
+    let ctx = JobContext::new(CancelToken::new(), Arc::new(|_: Progress| {}));
+    let req = request(
+        &[ws.path().join("sample.wav")],
+        ws.path(),
+        json!({ "format": "wav", "codec": "copy", "volume": 50 }),
+    );
+    let err = op.run(&req, &ctx).unwrap_err().to_string();
+    assert!(err.contains("Copy"), "unexpected error: {err}");
+}

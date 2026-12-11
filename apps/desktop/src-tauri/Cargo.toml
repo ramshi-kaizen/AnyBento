@@ -1,0 +1,18 @@
+[package]
+name = "anybento"
+version.workspace = true
+edition.workspace = true
+description = "ANYBENTO desktop app: local media and file conversion"
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+anybento-core.workspace = true
+anybento-job-manager.workspace = true
+anybento-tool-registry.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tauri.workspace = true
+tauri-plugin-dialog.workspace = true

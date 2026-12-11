@@ -1,0 +1,11 @@
+[package]
+name = "anybento-job-manager"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anybento-core.workspace = true
+anyhow.workspace = true
+anybento-tool-registry.workspace = true
+serde.workspace = true
+tokio.workspace = true

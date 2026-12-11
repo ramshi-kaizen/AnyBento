@@ -1,0 +1,7 @@
+[package]
+name = "anybento-libvips"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anybento-core.workspace = true

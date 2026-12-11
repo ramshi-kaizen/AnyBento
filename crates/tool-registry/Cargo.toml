@@ -1,0 +1,21 @@
+[package]
+name = "anybento-tool-registry"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anybento-core.workspace = true
+anybento-engine-image.workspace = true
+anybento-engine-video.workspace = true
+anybento-engine-audio.workspace = true
+anybento-engine-pdf.workspace = true
+anybento-engine-archive.workspace = true
+
+[dev-dependencies]
+anybento-file-manager.workspace = true
+image.workspace = true
+lopdf.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+zip.workspace = true
+zstd.workspace = true

@@ -1,0 +1,8 @@
+[package]
+name = "anybento-file-manager"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anybento-core.workspace = true
+infer.workspace = true

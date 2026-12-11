@@ -1,0 +1,73 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/desktop/src-tauri",
+    "crates/core",
+    "crates/file-manager",
+    "crates/job-manager",
+    "crates/tool-registry",
+    "crates/engines/image",
+    "crates/engines/video",
+    "crates/engines/audio",
+    "crates/engines/pdf",
+    "crates/engines/archive",
+    "crates/integrations/ffmpeg",
+    "crates/integrations/libvips",
+]
+# The Tauri shell needs WebKitGTK system libraries; `cargo test` on the
+# default members builds everything else on a plain machine.
+default-members = [
+    "crates/core",
+    "crates/file-manager",
+    "crates/job-manager",
+    "crates/tool-registry",
+    "crates/engines/image",
+    "crates/engines/video",
+    "crates/engines/audio",
+    "crates/engines/pdf",
+    "crates/engines/archive",
+    "crates/integrations/ffmpeg",
+    "crates/integrations/libvips",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+# Core
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tokio = { version = "1", features = ["sync"] }
+tracing = "0.1"
+# Desktop shell (Tauri 2)
+tauri = "2"
+tauri-build = "2"
+tauri-plugin-dialog = "2"
+# Image, PDF, archives, detection, audio
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
+lopdf = "0.38"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+tar = "0.4"
+zstd = "0.13"
+infer = "0.19"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "flac", "wav", "ogg", "vorbis", "isomp4", "pcm"] }
+
+# Internal crates
+anybento-core = { path = "crates/core" }
+anybento-file-manager = { path = "crates/file-manager" }
+anybento-job-manager = { path = "crates/job-manager" }
+anybento-tool-registry = { path = "crates/tool-registry" }
+anybento-engine-image = { path = "crates/engines/image" }
+anybento-engine-video = { path = "crates/engines/video" }
+anybento-engine-audio = { path = "crates/engines/audio" }
+anybento-engine-pdf = { path = "crates/engines/pdf" }
+anybento-engine-archive = { path = "crates/engines/archive" }
+anybento-ffmpeg = { path = "crates/integrations/ffmpeg" }
+anybento-libvips = { path = "crates/integrations/libvips" }
+
+[profile.release]
+codegen-units = 1
+lto = true

@@ -1,0 +1,11 @@
+[package]
+name = "anybento-engine-image"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anybento-core.workspace = true
+anybento-file-manager.workspace = true
+anybento-libvips.workspace = true
+image.workspace = true
+tracing.workspace = true

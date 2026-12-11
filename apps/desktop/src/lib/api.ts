@@ -1,0 +1,28 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { JobEvent, OperationDescriptor, ParamValue } from "./types";
+
+export interface StartJobRequest {
+  operationId: string;
+  inputs: string[];
+  outputDir: string | null;
+  params: Record<string, ParamValue>;
+}
+
+export const listOperations = () => invoke<OperationDescriptor[]>("list_operations");
+
+export const pickInputs = (op: OperationDescriptor) =>
+  invoke<string[] | null>("pick_inputs", {
+    label: op.input.label,
+    extensions: op.input.extensions,
+    multiple: op.input.multiple,
+  });
+
+export const pickFolder = () => invoke<string | null>("pick_folder");
+
+export const startJob = (request: StartJobRequest) => invoke<number>("start_job", { request });
+
+export const cancelJob = (jobId: number) => invoke<boolean>("cancel_job", { jobId });
+
+export const onJobEvent = (handler: (event: JobEvent) => void): Promise<UnlistenFn> =>
+  listen<JobEvent>("job-event", (message) => handler(message.payload));

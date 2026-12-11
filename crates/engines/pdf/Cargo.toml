@@ -1,0 +1,10 @@
+[package]
+name = "anybento-engine-pdf"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anybento-core.workspace = true
+anybento-file-manager.workspace = true
+image.workspace = true
+lopdf.workspace = true
