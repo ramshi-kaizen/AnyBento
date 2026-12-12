@@ -18,7 +18,13 @@ export const pickInputs = (op: OperationDescriptor) =>
     multiple: op.input.multiple,
   });
 
-export const audioWaveform = (path: string, bins: number) =>
+/// Opens a dialog for one file. Returns its path, or null when the user cancels.
+export const pickFile = (label: string, extensions: string[]) =>
+  invoke<string[] | null>("pick_inputs", { label, extensions, multiple: false }).then(
+    (paths) => paths?.[0] ?? null,
+  );
+
+export const audioWaveform =(path: string, bins: number) =>
   invoke<Waveform>("audio_waveform", { path, bins });
 
 export const pickFolder = () => invoke<string | null>("pick_folder");

@@ -13,14 +13,16 @@ interface Props {
   start: number;
   end: number;
   onChange: (start: number, end: number) => void;
+  /// Point mode: one handle picks a split point instead of a range.
+  point?: boolean;
 }
 
 /// Shortest selection the handles allow, in seconds.
 const MIN_LENGTH = 0.05;
 
 /// Waveform with draggable start and end handles, a playhead that follows the
-/// preview, and a play/stop button.
-export function TrimSelector({ src, wave, loading, error, start, end, onChange }: Props) {
+/// preview, and a play/stop button. In point mode only the start handle is shown.
+export function TrimSelector({ src, wave, loading, error, start, end, onChange, point = false }: Props) {
   const track = useRef<HTMLDivElement>(null);
   const audio = useRef<HTMLAudioElement>(null);
   const dragging = useRef<"start" | "end" | null>(null);
@@ -66,7 +68,9 @@ export function TrimSelector({ src, wave, loading, error, start, end, onChange }
   const onMove = (event: PointerEvent<HTMLDivElement>) => {
     if (!dragging.current) return;
     const seconds = timeAt(event.clientX);
-    if (dragging.current === "start") {
+    if (point) {
+      onChange(seconds, end);
+    } else if (dragging.current === "start") {
       onChange(Math.min(seconds, end - MIN_LENGTH), end);
     } else {
       onChange(start, Math.max(seconds, start + MIN_LENGTH));
@@ -137,7 +141,7 @@ export function TrimSelector({ src, wave, loading, error, start, end, onChange }
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
         >
-          {ready && (
+          {ready && !point && (
             <div
               className="absolute inset-y-0 bg-light/90"
               style={{ left: `${percentAt(start)}%`, width: `${percentAt(end) - percentAt(start)}%` }}
@@ -146,7 +150,7 @@ export function TrimSelector({ src, wave, loading, error, start, end, onChange }
           <div className="relative flex h-full items-center gap-px px-2">
             {bars.map((peak, index) => {
               const seconds = ((index + 0.5) / bars.length) * duration;
-              const inside = seconds >= start && seconds <= end;
+              const inside = !point && seconds >= start && seconds <= end;
               return (
                 <span
                   key={index}
@@ -160,7 +164,7 @@ export function TrimSelector({ src, wave, loading, error, start, end, onChange }
             <>
               <div
                 role="slider"
-                aria-label="Start of selection"
+                aria-label={point ? "Split point" : "Start of selection"}
                 aria-valuemin={0}
                 aria-valuemax={duration}
                 aria-valuenow={start}
@@ -170,18 +174,20 @@ export function TrimSelector({ src, wave, loading, error, start, end, onChange }
               >
                 <span className="mx-auto block h-full w-1 rounded-full bg-blue" />
               </div>
-              <div
-                role="slider"
-                aria-label="End of selection"
-                aria-valuemin={0}
-                aria-valuemax={duration}
-                aria-valuenow={end}
-                onPointerDown={beginDrag("end")}
-                className="absolute inset-y-0 z-10 w-3 -translate-x-1/2 cursor-ew-resize"
-                style={{ left: `${percentAt(end)}%` }}
-              >
-                <span className="mx-auto block h-full w-1 rounded-full bg-blue" />
-              </div>
+              {!point && (
+                <div
+                  role="slider"
+                  aria-label="End of selection"
+                  aria-valuemin={0}
+                  aria-valuemax={duration}
+                  aria-valuenow={end}
+                  onPointerDown={beginDrag("end")}
+                  className="absolute inset-y-0 z-10 w-3 -translate-x-1/2 cursor-ew-resize"
+                  style={{ left: `${percentAt(end)}%` }}
+                >
+                  <span className="mx-auto block h-full w-1 rounded-full bg-blue" />
+                </div>
+              )}
             </>
           )}
           {ready && position !== null && (
@@ -199,11 +205,18 @@ export function TrimSelector({ src, wave, loading, error, start, end, onChange }
         </div>
       </div>
 
-      <div className="flex justify-between text-xs text-muted">
-        <span>Start {formatTime(start)}</span>
-        <span>Length {formatTime(Math.max(0, end - start))}</span>
-        <span>End {formatTime(end)}</span>
-      </div>
+      {point ? (
+        <div className="flex justify-between text-xs text-muted">
+          <span>First part {formatTime(start)}</span>
+          <span>Second part {formatTime(Math.max(0, duration - start))}</span>
+        </div>
+      ) : (
+        <div className="flex justify-between text-xs text-muted">
+          <span>Start {formatTime(start)}</span>
+          <span>Length {formatTime(Math.max(0, end - start))}</span>
+          <span>End {formatTime(end)}</span>
+        </div>
+      )}
 
       {src && (
         <audio

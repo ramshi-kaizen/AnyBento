@@ -37,6 +37,11 @@ pub fn operations() -> Vec<Arc<dyn Operation>> {
         Arc::new(AudioTrim),
         Arc::new(AudioConcat),
         Arc::new(AudioCompress),
+        Arc::new(AudioPitch),
+        Arc::new(AudioSpeed),
+        Arc::new(AudioOmit),
+        Arc::new(AudioSplit),
+        Arc::new(AudioBitrate),
     ]
 }
 
@@ -224,7 +229,15 @@ fn codecs_for(format: &str) -> &'static [&'static str] {
     match format {
         "aiff" => &["auto", "pcm_s16le"],
         "mp3" => &["auto", "mp3"],
-        "wav" => &["auto", "pcm_s16le", "pcm_s24le", "pcm_s32le", "ac3", "mp3", "copy"],
+        "wav" => &[
+            "auto",
+            "pcm_s16le",
+            "pcm_s24le",
+            "pcm_s32le",
+            "ac3",
+            "mp3",
+            "copy",
+        ],
         "wma" => &["auto", "pcm_s16le", "pcm_s24le", "pcm_s32le", "ac3", "mp3"],
         _ => &["auto"],
     }
@@ -315,6 +328,192 @@ fn duration_of(ff: &Ffmpeg, path: &Path) -> OpResult<Option<f64>> {
     }
 }
 
+// ------------------------------------------------------ audio.pitch / audio.speed
+
+/// Pitch change in percent: +100 is one octave up, -100 one octave down.
+const PITCH_RANGE: (f64, f64) = (-100.0, 100.0);
+/// Speed multiplier: 0.5 is half speed, 3 is three times speed.
+const SPEED_RANGE: (f64, f64) = (0.5, 3.0);
+
+/// Sample rate of the file's first track, in Hz.
+fn sample_rate_of(path: &Path) -> OpResult<u32> {
+    let unreadable = || OpError::InvalidInput("cannot read the sample rate of this file".into());
+    let file = File::open(path).map_err(|_| unreadable())?;
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension() {
+        hint.with_extension(&ext.to_string_lossy());
+    }
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            stream,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|_| unreadable())?;
+    let track = probed.format.default_track().ok_or_else(unreadable)?;
+    track.codec_params.sample_rate.ok_or_else(unreadable)
+}
+
+/// Filters that change pitch but keep the length: the sample rate is moved to
+/// shift the pitch, then the tempo is changed back. None means no change.
+fn pitch_filter(percent: f64, rate: u32) -> Option<String> {
+    if percent.abs() < 1e-6 {
+        return None;
+    }
+    let ratio = 2f64.powf(percent / 100.0);
+    Some(format!(
+        "asetrate={:.3},aresample={rate},atempo={:.6}",
+        f64::from(rate) * ratio,
+        1.0 / ratio
+    ))
+}
+
+/// Tempo filters that change speed and keep the pitch. `atempo` accepts only
+/// 0.5 to 2 per filter, so larger factors are chained. None means no change.
+fn speed_filter(factor: f64) -> Option<String> {
+    if (factor - 1.0).abs() < 1e-6 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut rest = factor;
+    while rest > 2.0 {
+        parts.push("atempo=2.0".to_string());
+        rest /= 2.0;
+    }
+    parts.push(format!("atempo={rest:.6}"));
+    Some(parts.join(","))
+}
+
+/// One effect to apply: its filter chain, the output length for progress, and
+/// the file-name suffix.
+struct Effect {
+    filter: Option<String>,
+    out_duration: Option<f64>,
+    suffix: &'static str,
+}
+
+/// Renders one audio file through an effect, in the chosen format.
+fn render_effect(
+    req: &OperationRequest,
+    ctx: &JobContext,
+    ff: &Ffmpeg,
+    input: &Path,
+    format: &str,
+    effect: Effect,
+) -> OpResult<Vec<PathBuf>> {
+    let target = output_target(format)?;
+    let extension = target.extension;
+    let codec_args = codec_for("auto", target, ff)?;
+    let out = reserve_file(
+        &req.output_folder_for(input),
+        &stem_of(input),
+        effect.suffix,
+        extension,
+    )?;
+    let mut args = Args::new().pair("-i", input).arg("-vn");
+    if let Some(filter) = effect.filter {
+        args = args.pair("-af", filter);
+    }
+    let args = args.extend(codec_args).arg(out.path());
+    ff.run_job(ctx, args, effect.out_duration, "encode", (5.0, 100.0))?;
+    Ok(vec![out.commit()])
+}
+
+struct AudioPitch;
+
+impl Operation for AudioPitch {
+    fn descriptor(&self) -> OperationDescriptor {
+        OperationDescriptor {
+            id: "audio.pitch".into(),
+            label: "Change Pitch".into(),
+            group: "Audio".into(),
+            icon: "music".into(),
+            tone: Tone::Accent,
+            input: audio_input(false),
+            params: vec![
+                format_param(),
+                ParamSpec {
+                    key: "pitch".into(),
+                    visible_when: Vec::new(),
+                    help: None,
+                    label: "Change Pitch".into(),
+                    kind: ParamKind::Slider {
+                        default: 0.0,
+                        min: PITCH_RANGE.0,
+                        max: PITCH_RANGE.1,
+                        step: 1.0,
+                        help: String::new(),
+                    },
+                },
+            ],
+        }
+    }
+
+    fn run(&self, req: &OperationRequest, ctx: &JobContext) -> OpResult<Vec<PathBuf>> {
+        let input = req.single_input()?;
+        validate_inputs(&req.inputs, AUDIO_EXTENSIONS, Some("audio/"))?;
+        let percent = req.number("pitch", 0.0).clamp(PITCH_RANGE.0, PITCH_RANGE.1);
+        let format = req.text("format", "mp3");
+        let ff = Ffmpeg::locate()?;
+        let rate = sample_rate_of(input)?;
+        let duration = duration_of(&ff, input)?;
+        let effect = Effect {
+            filter: pitch_filter(percent, rate),
+            out_duration: duration,
+            suffix: "pitch-changed",
+        };
+        render_effect(req, ctx, &ff, input, &format, effect)
+    }
+}
+
+struct AudioSpeed;
+
+impl Operation for AudioSpeed {
+    fn descriptor(&self) -> OperationDescriptor {
+        OperationDescriptor {
+            id: "audio.speed".into(),
+            label: "Change Speed".into(),
+            group: "Audio".into(),
+            icon: "gauge".into(),
+            tone: Tone::Accent,
+            input: audio_input(false),
+            params: vec![
+                format_param(),
+                ParamSpec {
+                    key: "speed".into(),
+                    visible_when: Vec::new(),
+                    help: None,
+                    label: "Change Speed".into(),
+                    kind: ParamKind::Slider {
+                        default: 1.0,
+                        min: SPEED_RANGE.0,
+                        max: SPEED_RANGE.1,
+                        step: 0.05,
+                        help: String::new(),
+                    },
+                },
+            ],
+        }
+    }
+
+    fn run(&self, req: &OperationRequest, ctx: &JobContext) -> OpResult<Vec<PathBuf>> {
+        let input = req.single_input()?;
+        validate_inputs(&req.inputs, AUDIO_EXTENSIONS, Some("audio/"))?;
+        let factor = req.number("speed", 1.0).clamp(SPEED_RANGE.0, SPEED_RANGE.1);
+        let format = req.text("format", "mp3");
+        let ff = Ffmpeg::locate()?;
+        let duration = duration_of(&ff, input)?;
+        let effect = Effect {
+            filter: speed_filter(factor),
+            out_duration: duration.map(|d| d / factor),
+            suffix: "speed-changed",
+        };
+        render_effect(req, ctx, &ff, input, &format, effect)
+    }
+}
+
 // ------------------------------------------------------------ audio.convert
 
 struct AudioConvert;
@@ -385,28 +584,7 @@ impl Operation for AudioTrim {
             icon: "scissors".into(),
             tone: Tone::Accent,
             input: audio_input(false),
-            params: vec![
-                ParamSpec {
-                    key: "start".into(),
-                    visible_when: Vec::new(),
-                    help: None,
-                    label: "Start".into(),
-                    kind: ParamKind::Text {
-                        default: "00:00:00".into(),
-                        placeholder: "HH:MM:SS".into(),
-                    },
-                },
-                ParamSpec {
-                    key: "end".into(),
-                    visible_when: Vec::new(),
-                    help: None,
-                    label: "End (empty = end of file)".into(),
-                    kind: ParamKind::Text {
-                        default: String::new(),
-                        placeholder: "HH:MM:SS".into(),
-                    },
-                },
-            ],
+            params: selection_params(),
         }
     }
 
@@ -450,6 +628,263 @@ impl Operation for AudioTrim {
             .pair("-avoid_negative_ts", "make_zero")
             .arg(out.path());
         ff.run_job(ctx, args, Some(end - start), "trim", (5.0, 100.0))?;
+        Ok(vec![out.commit()])
+    }
+}
+
+/// The start and end times of a selection, shown on the waveform.
+fn selection_params() -> Vec<ParamSpec> {
+    vec![
+        ParamSpec {
+            key: "start".into(),
+            visible_when: Vec::new(),
+            help: None,
+            label: "Start".into(),
+            kind: ParamKind::Text {
+                default: "00:00:00".into(),
+                placeholder: "HH:MM:SS".into(),
+            },
+        },
+        ParamSpec {
+            key: "end".into(),
+            visible_when: Vec::new(),
+            help: None,
+            label: "End (empty = end of file)".into(),
+            kind: ParamKind::Text {
+                default: String::new(),
+                placeholder: "HH:MM:SS".into(),
+            },
+        },
+    ]
+}
+
+// -------------------------------------------------------------- audio.omit
+
+/// Removes the selected part and keeps the rest, joined into one file.
+struct AudioOmit;
+
+impl Operation for AudioOmit {
+    fn descriptor(&self) -> OperationDescriptor {
+        OperationDescriptor {
+            id: "audio.omit".into(),
+            label: "Omit".into(),
+            group: "Audio".into(),
+            icon: "eraser".into(),
+            tone: Tone::Accent,
+            input: audio_input(false),
+            params: selection_params(),
+        }
+    }
+
+    fn run(&self, req: &OperationRequest, ctx: &JobContext) -> OpResult<Vec<PathBuf>> {
+        let input = req.single_input()?;
+        validate_inputs(&req.inputs, AUDIO_EXTENSIONS, Some("audio/"))?;
+        let start = parse_time(&req.text("start", "00:00:00"))?;
+        let ff = Ffmpeg::locate()?;
+        let duration = duration_of(&ff, input)?;
+        let end_text = req.text("end", "");
+        let mut end = if end_text.is_empty() {
+            duration.ok_or_else(|| {
+                OpError::InvalidInput(
+                    "cannot read the length of this file; enter an end time".into(),
+                )
+            })?
+        } else {
+            parse_time(&end_text)?
+        };
+        if let Some(total) = duration {
+            end = end.min(total);
+        }
+        if end <= start {
+            return Err(OpError::InvalidInput(
+                "the end time must be after the start time".into(),
+            ));
+        }
+        // The part before the selection, and the part after it.
+        let keep_head = start > 0.0005;
+        let keep_tail = duration.is_none_or(|total| end < total - 0.0005);
+        if !keep_head && !keep_tail {
+            return Err(OpError::InvalidInput(
+                "the selection covers the whole file, so nothing would be left".into(),
+            ));
+        }
+
+        // Output keeps the input's format.
+        let format = extension_lower(input);
+        let target = output_target(&format)?;
+        ensure_encoder(&ff, target.encoder)?;
+
+        let mut branches = Vec::new();
+        if keep_head {
+            branches.push(format!("atrim=end={start:.3},asetpts=PTS-STARTPTS"));
+        }
+        if keep_tail {
+            branches.push(format!("atrim=start={end:.3},asetpts=PTS-STARTPTS"));
+        }
+        let filter = if branches.len() == 1 {
+            format!("[0:a]{}[out]", branches[0])
+        } else {
+            let mut f = String::new();
+            for (i, branch) in branches.iter().enumerate() {
+                f.push_str(&format!("[0:a]{branch}[p{i}];"));
+            }
+            for i in 0..branches.len() {
+                f.push_str(&format!("[p{i}]"));
+            }
+            f.push_str(&format!("concat=n={}:v=0:a=1[out]", branches.len()));
+            f
+        };
+        // What is left: the whole length minus the removed part.
+        let remaining = duration.map(|total| total - (end - start));
+
+        let out = reserve_file(
+            &req.output_folder_for(input),
+            &stem_of(input),
+            "omitted",
+            target.extension,
+        )?;
+        let args = Args::new()
+            .pair("-i", input)
+            .pair("-filter_complex", filter)
+            .pair("-map", "[out]")
+            .extend(target.args)
+            .arg(out.path());
+        ff.run_job(ctx, args, remaining, "omit", (5.0, 100.0))?;
+        Ok(vec![out.commit()])
+    }
+}
+
+// -------------------------------------------------------------- audio.split
+
+/// Cuts one file in two at a chosen point, without re-encoding.
+struct AudioSplit;
+
+impl Operation for AudioSplit {
+    fn descriptor(&self) -> OperationDescriptor {
+        OperationDescriptor {
+            id: "audio.split".into(),
+            label: "Split".into(),
+            group: "Audio".into(),
+            icon: "scissors".into(),
+            tone: Tone::Accent,
+            input: audio_input(false),
+            params: vec![ParamSpec {
+                key: "point".into(),
+                visible_when: Vec::new(),
+                help: None,
+                label: "Split point".into(),
+                kind: ParamKind::Text {
+                    default: "00:00:00".into(),
+                    placeholder: "HH:MM:SS".into(),
+                },
+            }],
+        }
+    }
+
+    fn run(&self, req: &OperationRequest, ctx: &JobContext) -> OpResult<Vec<PathBuf>> {
+        let input = req.single_input()?;
+        validate_inputs(&req.inputs, AUDIO_EXTENSIONS, Some("audio/"))?;
+        let point = parse_time(&req.text("point", "00:00:00"))?;
+        let ff = Ffmpeg::locate()?;
+        let duration = duration_of(&ff, input)?;
+        if point <= 0.0005 || duration.is_some_and(|total| point >= total - 0.0005) {
+            return Err(OpError::InvalidInput(
+                "the split point must be inside the file, not at its start or end".into(),
+            ));
+        }
+
+        // Output keeps the input's format; both parts are stream copies.
+        let format = extension_lower(input);
+        let first = reserve_file(
+            &req.output_folder_for(input),
+            &stem_of(input),
+            "part-1",
+            &format,
+        )?;
+        let second = reserve_file(
+            &req.output_folder_for(input),
+            &stem_of(input),
+            "part-2",
+            &format,
+        )?;
+        let args = Args::new()
+            .pair("-i", input)
+            .pair("-map", "0:a")
+            .pair("-t", format!("{point:.3}"))
+            .pair("-c", "copy")
+            .arg(first.path())
+            .pair("-ss", format!("{point:.3}"))
+            .pair("-map", "0:a")
+            .pair("-c", "copy")
+            .arg(second.path());
+        ff.run_job(ctx, args, duration, "split", (5.0, 100.0))?;
+        Ok(vec![first.commit(), second.commit()])
+    }
+}
+
+// ------------------------------------------------------------ audio.bitrate
+
+/// Lowest and highest bitrate the slider offers, in kb/s.
+const BITRATE_RANGE: (f64, f64) = (8.0, 320.0);
+
+/// Re-encodes an MP3 at a new bitrate. LAME only makes standard MP3 bitrates,
+/// so the request is rounded down to the nearest one.
+struct AudioBitrate;
+
+impl Operation for AudioBitrate {
+    fn descriptor(&self) -> OperationDescriptor {
+        OperationDescriptor {
+            id: "audio.bitrate".into(),
+            label: "Change Bitrate".into(),
+            group: "Audio".into(),
+            icon: "gauge".into(),
+            tone: Tone::Accent,
+            input: InputSpec {
+                label: "Audio file".into(),
+                extensions: vec!["mp3".into()],
+                multiple: false,
+            },
+            params: vec![ParamSpec {
+                key: "bitrate".into(),
+                visible_when: Vec::new(),
+                help: None,
+                label: "New bitrate".into(),
+                kind: ParamKind::Slider {
+                    default: 128.0,
+                    min: BITRATE_RANGE.0,
+                    max: BITRATE_RANGE.1,
+                    step: 1.0,
+                    help: String::new(),
+                },
+            }],
+        }
+    }
+
+    fn run(&self, req: &OperationRequest, ctx: &JobContext) -> OpResult<Vec<PathBuf>> {
+        let input = req.single_input()?;
+        validate_inputs(&req.inputs, &["mp3"], Some("audio/"))?;
+        let wanted = req
+            .number("bitrate", 128.0)
+            .clamp(BITRATE_RANGE.0, BITRATE_RANGE.1);
+        let bitrate = mp3_bitrate_at_most(wanted);
+        let ff = Ffmpeg::locate()?;
+        ensure_encoder(&ff, "libmp3lame")?;
+        let duration = duration_of(&ff, input)?;
+        ctx.report(0.0, "plan", format!("Encoding at {bitrate} kbps"));
+
+        let out = reserve_file(
+            &req.output_folder_for(input),
+            &stem_of(input),
+            &format!("{bitrate}kbps"),
+            "mp3",
+        )?;
+        let args = Args::new()
+            .pair("-i", input)
+            .arg("-vn")
+            .pair("-c:a", "libmp3lame")
+            .pair("-b:a", format!("{bitrate}k"))
+            .arg(out.path());
+        ff.run_job(ctx, args, duration, "encode", (5.0, 100.0))?;
         Ok(vec![out.commit()])
     }
 }
@@ -879,6 +1314,8 @@ pub struct Waveform {
     pub duration: f64,
     /// `bins` peak levels from 0.0 to 1.0.
     pub peaks: Vec<f32>,
+    /// Average bitrate in kb/s, from the file size and length (0 when unknown).
+    pub bitrate_kbps: f64,
 }
 
 /// Decodes an audio file with Symphonia and returns its peak levels in `bins` buckets.
@@ -962,5 +1399,14 @@ pub fn waveform(path: &Path, bins: usize) -> OpResult<Waveform> {
             *peak /= top;
         }
     }
-    Ok(Waveform { duration, peaks })
+    let bitrate_kbps = if duration > 0.0 {
+        std::fs::metadata(path)?.len() as f64 * 8.0 / duration / 1000.0
+    } else {
+        0.0
+    };
+    Ok(Waveform {
+        duration,
+        peaks,
+        bitrate_kbps,
+    })
 }

@@ -7,9 +7,12 @@ use anybento_core::{
     ParamKind, ParamSpec, Tone,
 };
 use anybento_ffmpeg::{Args, Ffmpeg};
-use anybento_file_manager::{reserve_file, stem_of, validate_inputs, TempWorkspace};
-use std::path::{Path, PathBuf};
+use anybento_file_manager::{reserve_file, stem_of, validate_inputs};
+use std::path::PathBuf;
 use std::sync::Arc;
+
+mod compress;
+mod convert;
 
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v", "mkv", "avi", "webm"];
 const AUDIO_BITRATE_KBPS: f64 = 128.0;
@@ -18,9 +21,8 @@ const MIN_VIDEO_KBPS: f64 = 50.0;
 
 pub fn operations() -> Vec<Arc<dyn Operation>> {
     vec![
-        Arc::new(ConvertMp4),
+        Arc::new(Convert),
         Arc::new(Compress),
-        Arc::new(CompressFixed),
         Arc::new(ExtractPhoto),
         Arc::new(ExtractAudio),
         Arc::new(VideoToGif),
@@ -51,13 +53,6 @@ fn number(key: &str, label: &str, default: f64, min: f64, max: f64, step: f64) -
             step,
         },
     }
-}
-
-/// Input duration in seconds, from the container. Fails when unknown.
-fn required_duration(ff: &Ffmpeg, input: &Path) -> OpResult<f64> {
-    ff.duration(input)?.ok_or_else(|| {
-        OpError::InvalidInput(format!("cannot read the length of {}", input.display()))
-    })
 }
 
 /// H.264 + AAC MP4 arguments shared by convert and Live Photo conversion.
@@ -108,26 +103,25 @@ fn fps_width_params() -> Vec<ParamSpec> {
     ]
 }
 
-// ---------------------------------------------------------- video.convert_mp4
+// ------------------------------------------------------------ video.convert
 
-struct ConvertMp4;
+struct Convert;
 
-impl Operation for ConvertMp4 {
+impl Operation for Convert {
     fn descriptor(&self) -> OperationDescriptor {
         OperationDescriptor {
-            id: "video.convert_mp4".into(),
-            label: "Convert to MP4".into(),
+            id: "video.convert".into(),
+            label: "Convert".into(),
             group: "Video".into(),
             icon: "refresh-cw".into(),
             tone: Tone::Primary,
             input: video_input("Videos", VIDEO_EXTENSIONS),
-            params: vec![],
+            params: convert::params(),
         }
     }
 
     fn run(&self, req: &OperationRequest, ctx: &JobContext) -> OpResult<Vec<PathBuf>> {
-        validate_inputs(&req.inputs, VIDEO_EXTENSIONS, Some("video/"))?;
-        mp4_convert(ctx, req, "converted")
+        convert::run(req, ctx)
     }
 }
 
@@ -144,46 +138,15 @@ impl Operation for Compress {
             icon: "maximize-2".into(),
             tone: Tone::Accent,
             input: video_input("Videos", VIDEO_EXTENSIONS),
-            params: vec![number(
-                "crf",
-                "Quality (CRF, lower is better)",
-                28.0,
-                18.0,
-                35.0,
-                1.0,
-            )],
+            params: compress::params(),
         }
     }
 
     fn run(&self, req: &OperationRequest, ctx: &JobContext) -> OpResult<Vec<PathBuf>> {
-        let input = req.single_input()?;
         validate_inputs(&req.inputs, VIDEO_EXTENSIONS, Some("video/"))?;
-        let crf = req.number("crf", 28.0).clamp(18.0, 35.0).round() as i64;
-        let ff = Ffmpeg::locate()?;
-        let duration = ff.duration(input)?;
-        let out = reserve_file(
-            &req.output_folder_for(input),
-            &stem_of(input),
-            "compressed",
-            "mp4",
-        )?;
-        let args = Args::new()
-            .pair("-i", input)
-            .pair("-c:v", "libx264")
-            .pair("-preset", "medium")
-            .pair("-crf", crf.to_string())
-            .pair("-c:a", "aac")
-            .pair("-b:a", "128k")
-            .pair("-movflags", "+faststart")
-            .arg(out.path());
-        ff.run_job(ctx, args, duration, "encode", (5.0, 100.0))?;
-        Ok(vec![out.commit()])
+        compress::run(req, ctx)
     }
 }
-
-// ---------------------------------------------- video.compress_fixed (2-pass)
-
-struct CompressFixed;
 
 /// Video bitrate (kbps) that fits `target_mb` megabytes in `duration` seconds.
 fn fixed_size_video_kbps(target_mb: f64, duration: f64) -> OpResult<f64> {
@@ -193,89 +156,10 @@ fn fixed_size_video_kbps(target_mb: f64, duration: f64) -> OpResult<f64> {
     if video_kbps < MIN_VIDEO_KBPS {
         let min_mb = (MIN_VIDEO_KBPS + AUDIO_BITRATE_KBPS) * duration / 8_000.0 / 0.97;
         return Err(OpError::InvalidInput(format!(
-            "a {target_mb:.1} MB target is too small for this {duration:.0} s video; try at least {min_mb:.1} MB"
+            "a {target_mb:.2} MB target is too small for this {duration:.0} s video; try at least {min_mb:.2} MB"
         )));
     }
     Ok(video_kbps)
-}
-
-impl Operation for CompressFixed {
-    fn descriptor(&self) -> OperationDescriptor {
-        OperationDescriptor {
-            id: "video.compress_fixed".into(),
-            label: "Compress to fixed size".into(),
-            group: "Video".into(),
-            icon: "frame".into(),
-            tone: Tone::Accent,
-            input: video_input("Videos", VIDEO_EXTENSIONS),
-            params: vec![number(
-                "target_mb",
-                "Target size (MB)",
-                25.0,
-                1.0,
-                100_000.0,
-                1.0,
-            )],
-        }
-    }
-
-    fn run(&self, req: &OperationRequest, ctx: &JobContext) -> OpResult<Vec<PathBuf>> {
-        let input = req.single_input()?;
-        validate_inputs(&req.inputs, VIDEO_EXTENSIONS, Some("video/"))?;
-        let target_mb = req.number("target_mb", 25.0).max(1.0);
-        let ff = Ffmpeg::locate()?;
-        let duration = required_duration(&ff, input)?;
-        let video_kbps = fixed_size_video_kbps(target_mb, duration)?;
-        let bitrate = format!("{}k", video_kbps.round() as i64);
-
-        let workspace = TempWorkspace::new()?;
-        let passlog = workspace.path().join("pass");
-        let passlog_arg = passlog.as_os_str();
-        ctx.report(2.0, "pass 1", format!("Analysing at {bitrate}bps"));
-        // First pass writes statistics only; FFmpeg's null muxer discards the video.
-        let first = Args::new()
-            .pair("-i", input)
-            .pair("-c:v", "libx264")
-            .pair("-b:v", &bitrate)
-            .pair("-preset", "medium")
-            .pair("-pass", "1")
-            .pair("-passlogfile", passlog_arg)
-            .arg("-an")
-            .pair("-f", "null")
-            .arg("-");
-        ff.run_job(ctx, first, Some(duration), "pass 1", (2.0, 50.0))?;
-
-        let out = reserve_file(
-            &req.output_folder_for(input),
-            &stem_of(input),
-            "fixed-size",
-            "mp4",
-        )?;
-        let second = Args::new()
-            .pair("-i", input)
-            .pair("-c:v", "libx264")
-            .pair("-b:v", &bitrate)
-            .pair("-preset", "medium")
-            .pair("-pass", "2")
-            .pair("-passlogfile", passlog_arg)
-            .pair("-c:a", "aac")
-            .pair("-b:a", "128k")
-            .pair("-movflags", "+faststart")
-            .arg(out.path());
-        ff.run_job(ctx, second, Some(duration), "pass 2", (50.0, 100.0))?;
-
-        let size = std::fs::metadata(out.path())?.len() as f64 / 1_000_000.0;
-        if size > target_mb {
-            ctx.report(
-                100.0,
-                "done",
-                format!("Finished at {size:.1} MB, above the {target_mb:.1} MB target"),
-            );
-        } else {
-            ctx.report(100.0, "done", format!("Finished at {size:.1} MB"));
-        }
-        Ok(vec![out.commit()])
-    }
 }
 
 // --------------------------------------------------------- video.extract_photo

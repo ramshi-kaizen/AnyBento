@@ -12,7 +12,9 @@ export type ParamKind =
   | { type: "text"; default: string; placeholder: string }
   | { type: "select"; default: string; options: SelectOption[] }
   | { type: "slider"; default: number; min: number; max: number; step: number; help: string }
-  | { type: "toggle"; default: boolean; help: string };
+  | { type: "toggle"; default: boolean; help: string }
+  | { type: "heading" }
+  | { type: "file"; default: string; extensions: string[] };
 
 /// Shows a parameter only when another parameter has this value.
 export interface Condition {
@@ -54,6 +56,8 @@ export interface Range {
 export interface Waveform {
   duration: number;
   peaks: number[];
+  /// Average bitrate in kb/s (0 when unknown).
+  bitrate_kbps: number;
 }
 
 export type ParamValue = string | number | boolean;

@@ -26,6 +26,7 @@ export function groupOperations(ops: OperationDescriptor[]): OperationGroup[] {
 export function defaultValues(op: OperationDescriptor): Record<string, ParamValue> {
   const values: Record<string, ParamValue> = {};
   for (const param of op.params) {
+    if (param.kind.type === "heading") continue;
     values[param.key] = param.kind.default;
   }
   return values;
@@ -38,6 +39,7 @@ export function requestParams(
 ): Record<string, ParamValue> {
   const out: Record<string, ParamValue> = {};
   for (const param of op.params) {
+    if (param.kind.type === "heading") continue;
     const raw = values[param.key] ?? param.kind.default;
     switch (param.kind.type) {
       case "number":

@@ -131,34 +131,128 @@ fn ext_of(path: &Path) -> String {
 fn registry_holds_every_operation_once() {
     let registry = default_registry();
     let descriptors = registry.descriptors();
-    assert_eq!(descriptors.len(), 20);
+    assert_eq!(descriptors.len(), 24);
     let ids: HashSet<_> = descriptors.iter().map(|d| d.id.clone()).collect();
-    assert_eq!(ids.len(), 20, "operation ids must be unique");
+    assert_eq!(ids.len(), 24, "operation ids must be unique");
 
     let mut per_group = std::collections::BTreeMap::new();
     for d in &descriptors {
         *per_group.entry(d.group.as_str()).or_insert(0) += 1;
     }
-    assert_eq!(per_group["Video"], 5);
-    assert_eq!(per_group["Audio"], 4);
+    assert_eq!(per_group["Video"], 4);
+    assert_eq!(per_group["Audio"], 9);
     assert_eq!(per_group["PDF"], 1);
     assert_eq!(per_group["Archive"], 2);
     assert_eq!(per_group["Photo"], 4);
     assert_eq!(per_group["GIF"], 4);
 }
 
+/// Reads one ffprobe value of the first stream of a kind, such as "width" of "v".
+fn probe(path: &Path, stream: &str, entry: &str) -> String {
+    let output = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", stream, "-show_entries"])
+        .arg(format!("stream={entry}"))
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .expect("ffprobe runs");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
 #[test]
-fn video_convert_to_mp4() {
+fn video_convert_defaults_to_mp4() {
     if !ffmpeg_available() {
         return;
     }
     let ws = TempWorkspace::new().unwrap();
     make_media(ws.path());
     let out = run(
-        "video.convert_mp4",
+        "video.convert",
         request(&[ws.path().join("sample.mov")], ws.path(), json!({})),
     );
     assert_eq!(ext_of(&out[0]), "mp4");
+}
+
+#[test]
+fn video_convert_writes_each_container() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let input = vec![ws.path().join("sample.mov")];
+    for format in ["mkv", "avi", "mov", "flv", "webm", "3gp"] {
+        let out = run(
+            "video.convert",
+            request(&input, ws.path(), json!({ "format": format })),
+        );
+        assert_eq!(ext_of(&out[0]), format, "{format}");
+    }
+}
+
+#[test]
+fn video_convert_custom_size_and_removed_audio() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let input = vec![ws.path().join("sample.mov")];
+    let out = run(
+        "video.convert",
+        request(
+            &input,
+            ws.path(),
+            json!({
+                "resize": "resolution",
+                "resolution": "custom",
+                "custom_width": 320,
+                "custom_height": 240,
+                "fit": "scale",
+                "remove_audio": true,
+            }),
+        ),
+    );
+    assert_eq!(probe(&out[0], "v:0", "width"), "320");
+    assert_eq!(probe(&out[0], "v:0", "height"), "240");
+    assert_eq!(
+        probe(&out[0], "a", "codec_name"),
+        "",
+        "audio was not removed"
+    );
+}
+
+#[test]
+fn video_convert_trims_and_refuses_copy_with_changes() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let input = vec![ws.path().join("sample.mov")];
+    let out = run(
+        "video.convert",
+        request(
+            &input,
+            ws.path(),
+            json!({ "trim_start": "00:00:00.50", "trim_end": "00:00:01.50" }),
+        ),
+    );
+    let len: f64 = probe(&out[0], "v:0", "duration").parse().unwrap_or(0.0);
+    assert!((len - 1.0).abs() < 0.15, "trim gave {len:.2}s");
+
+    let registry = default_registry();
+    let op = registry.get("video.convert").unwrap();
+    let ctx = JobContext::new(CancelToken::new(), Arc::new(|_: Progress| {}));
+    let refused = op.run(
+        &request(
+            &input,
+            ws.path(),
+            json!({ "video_codec": "copy", "rotate": "90" }),
+        ),
+        &ctx,
+    );
+    assert!(refused.is_err(), "copy with rotation should be refused");
 }
 
 #[test]
@@ -173,28 +267,9 @@ fn video_compress() {
         request(
             &[ws.path().join("sample.mp4")],
             ws.path(),
-            json!({ "crf": 30 }),
+            json!({ "crf": "30" }),
         ),
     );
-}
-
-#[test]
-fn video_compress_to_fixed_size_targets_the_size() {
-    if !ffmpeg_available() {
-        return;
-    }
-    let ws = TempWorkspace::new().unwrap();
-    make_media(ws.path());
-    let out = run(
-        "video.compress_fixed",
-        request(
-            &[ws.path().join("sample.mp4")],
-            ws.path(),
-            json!({ "target_mb": 1 }),
-        ),
-    );
-    let size = fs::metadata(&out[0]).unwrap().len();
-    assert!(size < 1_500_000, "expected about 1 MB, got {size} bytes");
 }
 
 #[test]
@@ -750,7 +825,11 @@ fn audio_merge_cuts_each_selection_before_joining() {
         ),
     );
     let wave = anybento_engine_audio::waveform(&out[0], 16).unwrap();
-    assert!((wave.duration - 2.0).abs() < 0.1, "merged length was {}", wave.duration);
+    assert!(
+        (wave.duration - 2.0).abs() < 0.1,
+        "merged length was {}",
+        wave.duration
+    );
 }
 
 #[test]
@@ -771,4 +850,261 @@ fn audio_merge_refuses_an_empty_selection() {
     );
     let err = op.run(&req, &ctx).unwrap_err().to_string();
     assert!(err.contains("empty"), "unexpected error: {err}");
+}
+
+/// Length of an audio file in seconds, read with ffprobe.
+fn audio_seconds(path: &Path) -> f64 {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .expect("ffprobe runs");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("duration")
+}
+
+#[test]
+fn audio_speed_changes_length_and_keeps_format() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let input = vec![ws.path().join("sample.wav")];
+    for (speed, expected) in [(2.0, 1.0), (3.0, 2.0 / 3.0), (0.5, 4.0), (1.0, 2.0)] {
+        let out = run(
+            "audio.speed",
+            request(
+                &input,
+                ws.path(),
+                json!({ "format": "wav", "speed": speed }),
+            ),
+        );
+        let len = audio_seconds(&out[0]);
+        assert!(
+            (len - expected).abs() < 0.05,
+            "speed {speed}: expected {expected:.2}s, got {len:.2}s"
+        );
+        assert_eq!(ext_of(&out[0]), "wav");
+    }
+}
+
+#[test]
+fn audio_pitch_keeps_length() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let input = vec![ws.path().join("sample.wav")];
+    for pitch in [-100.0, -50.0, 0.0, 50.0, 100.0] {
+        let out = run(
+            "audio.pitch",
+            request(
+                &input,
+                ws.path(),
+                json!({ "format": "mp3", "pitch": pitch }),
+            ),
+        );
+        let len = audio_seconds(&out[0]);
+        assert!(
+            (len - 2.0).abs() < 0.1,
+            "pitch {pitch}: expected 2.00s, got {len:.2}s"
+        );
+        assert_eq!(ext_of(&out[0]), "mp3");
+    }
+}
+
+#[test]
+fn audio_split_makes_two_parts_at_the_point() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let input = vec![ws.path().join("sample.wav")];
+    // The file is 2 s long.
+    let out = run(
+        "audio.split",
+        request(&input, ws.path(), json!({ "point": "0.5" })),
+    );
+    assert_eq!(out.len(), 2, "a split makes two files");
+    assert!((audio_seconds(&out[0]) - 0.5).abs() < 0.08);
+    assert!((audio_seconds(&out[1]) - 1.5).abs() < 0.08);
+    assert_eq!(ext_of(&out[0]), "wav");
+}
+
+#[test]
+fn audio_split_refuses_points_at_the_edges() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let input = vec![ws.path().join("sample.wav")];
+    let registry = default_registry();
+    let op = registry.get("audio.split").unwrap();
+    let ctx = JobContext::new(CancelToken::new(), Arc::new(|_: Progress| {}));
+    for point in ["0", "2", "5"] {
+        assert!(
+            op.run(&request(&input, ws.path(), json!({ "point": point })), &ctx)
+                .is_err(),
+            "point {point} should be refused"
+        );
+    }
+}
+
+#[test]
+fn audio_bitrate_rounds_to_a_standard_mp3_rate() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    // Make an MP3 to re-encode.
+    let source = run(
+        "audio.convert",
+        request(
+            &[ws.path().join("sample.wav")],
+            ws.path(),
+            json!({ "format": "mp3" }),
+        ),
+    );
+    let out = run(
+        "audio.bitrate",
+        request(&source, ws.path(), json!({ "bitrate": 136 })),
+    );
+    assert_eq!(ext_of(&out[0]), "mp3");
+    assert!(
+        out[0].to_string_lossy().contains("128kbps"),
+        "136 kb/s should round down to 128: {}",
+        out[0].display()
+    );
+}
+
+#[test]
+fn audio_omit_removes_the_selection_and_keeps_the_rest() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let input = vec![ws.path().join("sample.wav")];
+    // (start, end, expected remaining seconds): the file is 2 s long.
+    for (start, end, expected) in [
+        ("0.5", "1.5", 1.0),
+        ("0", "0.5", 1.5),
+        ("1.5", "", 1.5),
+        ("0.8", "1.2", 1.6),
+    ] {
+        let out = run(
+            "audio.omit",
+            request(&input, ws.path(), json!({ "start": start, "end": end })),
+        );
+        let len = audio_seconds(&out[0]);
+        assert!(
+            (len - expected).abs() < 0.08,
+            "omit {start}-{end}: expected {expected:.2}s left, got {len:.2}s"
+        );
+        assert_eq!(ext_of(&out[0]), "wav");
+    }
+}
+
+#[test]
+fn audio_omit_refuses_empty_and_whole_file_selections() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let input = vec![ws.path().join("sample.wav")];
+    let registry = default_registry();
+    let op = registry.get("audio.omit").unwrap();
+    let ctx = JobContext::new(CancelToken::new(), Arc::new(|_: Progress| {}));
+    for params in [
+        json!({ "start": "1.5", "end": "0.5" }),
+        json!({ "start": "0", "end": "" }),
+    ] {
+        let err = op
+            .run(&request(&input, ws.path(), params.clone()), &ctx)
+            .expect_err("should be refused");
+        assert!(
+            !err.to_string().is_empty(),
+            "{params} gave an empty message"
+        );
+    }
+}
+
+#[test]
+fn video_compress_methods_apply_their_setting() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let input = vec![ws.path().join("sample.mp4")];
+
+    // Resolution by width keeps the aspect ratio: 320 wide gives 240 high for 4:3 media.
+    let out = run(
+        "video.compress",
+        request(
+            &input,
+            ws.path(),
+            json!({
+                "compression_method": "resolution",
+                "resize_mode": "width",
+                "width": 320,
+            }),
+        ),
+    );
+    assert_eq!(probe(&out[0], "v:0", "width"), "320");
+
+    // Preset: 240p fits inside the box, so 352x240 media stays 352x240 at most.
+    let out = run(
+        "video.compress",
+        request(
+            &input,
+            ws.path(),
+            json!({ "compression_method": "resolution", "resize_mode": "preset", "preset": "240p" }),
+        ),
+    );
+    let width: i64 = probe(&out[0], "v:0", "width").parse().unwrap();
+    assert!(width <= 352, "preset 240p gave width {width}");
+
+    // A capped bitrate is accepted and writes an MP4.
+    let out = run(
+        "video.compress",
+        request(
+            &input,
+            ws.path(),
+            json!({ "compression_method": "max_bitrate", "crf": "23", "max_bitrate": 500, "bufsize": 1000 }),
+        ),
+    );
+    assert_eq!(ext_of(&out[0]), "mp4");
+
+    // The sample is too small for a percentage target: the engine refuses it clearly.
+    let registry = default_registry();
+    let op = registry.get("video.compress").unwrap();
+    let ctx = JobContext::new(CancelToken::new(), Arc::new(|_: Progress| {}));
+    let refused = op
+        .run(
+            &request(
+                &input,
+                ws.path(),
+                json!({ "compression_method": "percentage", "percentage": 50 }),
+            ),
+            &ctx,
+        )
+        .expect_err("a too-small target should be refused")
+        .to_string();
+    assert!(refused.contains("too small"), "{refused}");
 }

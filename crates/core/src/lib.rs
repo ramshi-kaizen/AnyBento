@@ -112,6 +112,13 @@ pub enum ParamKind {
     },
     /// A yes/no checkbox.
     Toggle { default: bool, help: String },
+    /// A section title that groups the controls after it. It holds no value.
+    Heading,
+    /// A file chosen with a file dialog. The value is its path ("" when none).
+    File {
+        default: String,
+        extensions: Vec<String>,
+    },
 }
 
 /// Shows a parameter only when another parameter has a given value.

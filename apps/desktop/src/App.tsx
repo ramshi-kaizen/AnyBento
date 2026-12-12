@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { applyEvent, newJob, type JobMeta, type JobView } from "./lib/jobs";
-import { cancelJob, listOperations, onJobEvent, pickFolder, pickInputs, startJob } from "./lib/api";
+import { cancelJob, listOperations, onJobEvent, pickFile, pickFolder, pickInputs, startJob } from "./lib/api";
 import { defaultValues, groupOperations, requestParams } from "./lib/groups";
 import type { OperationDescriptor, ParamValue, Range } from "./lib/types";
 import { JobList } from "./components/JobList";
@@ -35,6 +35,8 @@ export default function App() {
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [jobs, setJobs] = useState<JobView[]>([]);
   const jobMeta = useRef(new Map<number, JobMeta>());
+  /// Jobs the user cleared. Their late events must not bring them back.
+  const clearedJobs = useRef(new Set<number>());
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -45,6 +47,7 @@ export default function App() {
       .catch((e) => active && setLoadError(String(e)));
 
     onJobEvent((event) => {
+      if (clearedJobs.current.has(event.job_id)) return;
       const meta = jobMeta.current.get(event.job_id);
       setJobs((prev) => applyEvent(prev, event, meta));
     }).then((stop) => {
@@ -107,6 +110,18 @@ export default function App() {
       return { ...prev, [op.id]: { ...current, ranges: { ...current.ranges, [path]: { start, end } } } };
     });
 
+  /// Picks the file for a file-type option, such as a subtitle file.
+  const chooseFile = async (op: OperationDescriptor, key: string) => {
+    const param = op.params.find((p) => p.key === key);
+    if (!param || param.kind.type !== "file") return;
+    try {
+      const picked = await pickFile(param.label, param.kind.extensions);
+      if (picked) updateValues(op, { [key]: picked });
+    } catch (e) {
+      updateDraft(op, { error: String(e) });
+    }
+  };
+
   const chooseFolder = async (op: OperationDescriptor) => {
     try {
       const folder = await pickFolder();
@@ -145,14 +160,39 @@ export default function App() {
   };
 
   const cancel = (jobId: number) => void cancelJob(jobId);
-  const dismiss = (jobId: number) => setJobs((prev) => prev.filter((job) => job.id !== jobId));
-  const goHome = () => setRoute({ name: "home" });
-  const open = (opId: string) => setRoute({ name: "tool", opId });
+  const dismiss = (jobId: number) => {
+    clearedJobs.current.add(jobId);
+    setJobs((prev) => prev.filter((job) => job.id !== jobId));
+  };
+
+  /// Drops a tool's selections and files, and its jobs. Running jobs are cancelled first.
+  const resetTool = (opId: string) => {
+    setDrafts((prev) => {
+      const { [opId]: _removed, ...rest } = prev;
+      return rest;
+    });
+    for (const job of jobs) {
+      if (job.opId !== opId) continue;
+      clearedJobs.current.add(job.id);
+      if (job.status === "running") void cancelJob(job.id);
+    }
+    setJobs((prev) => prev.filter((job) => job.opId !== opId));
+  };
+
+  // Leaving a tool, by Back or by opening another one, resets its selections.
+  const goHome = () => {
+    if (route.name === "tool") resetTool(route.opId);
+    setRoute({ name: "home" });
+  };
+  const open = (opId: string) => {
+    if (route.name === "tool" && route.opId !== opId) resetTool(route.opId);
+    setRoute({ name: "tool", opId });
+  };
 
   const settingsOpen = route.name === "tool" && selected && draft;
 
   return (
-    <div className="min-h-screen bg-page lg:grid lg:h-screen lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] lg:overflow-hidden">
+    <div className="min-h-screen bg-page lg:grid lg:h-screen lg:grid-cols-[minmax(0,3fr)_minmax(0,7fr)] lg:overflow-hidden">
       <section
         className={`px-4 pb-10 pt-6 lg:h-screen lg:overflow-y-auto lg:px-8 ${route.name === "home" ? "" : "hidden lg:block"}`}
       >
@@ -188,16 +228,17 @@ export default function App() {
             error={draft.error}
             jobs={jobs.filter((job) => job.opId === selected.id)}
             onBack={goHome}
-            onReset={() => updateDraft(selected, emptyDraft(selected))}
+            onReset={() => resetTool(selected.id)}
             onChooseInputs={() => choose(selected)}
             onChooseOutput={() => chooseFolder(selected)}
+            onChooseFile={(key) => chooseFile(selected, key)}
             onResetOutput={() => updateDraft(selected, { outputDir: null })}
             onChange={(key, value) =>
-              // A codec belongs to one format, so changing format resets it to Auto.
+              // A codec belongs to one format, so changing format resets the codecs to Auto.
               updateValues(
                 selected,
-                key === "format" && selected.params.some((p) => p.key === "codec")
-                  ? { format: value, codec: "auto" }
+                key === "format" && selected.params.some((p) => /codec$/.test(p.key))
+                  ? { format: value, codec: "auto", video_codec: "auto", audio_codec: "auto" }
                   : { [key]: value },
               )
             }

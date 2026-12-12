@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
-import { ArrowLeft, ChevronDown } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
 import { audioWaveform } from "../lib/api";
 import type { JobView } from "../lib/jobs";
-import type { OperationDescriptor, ParamValue, Range, Waveform } from "../lib/types";
+import type { OperationDescriptor, ParamSpec, ParamValue, Range, Waveform } from "../lib/types";
 import { fileName, visibleParams } from "../lib/groups";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { JobList } from "./JobList";
 import { MergeFiles } from "./MergeFiles";
 import { TrimSelector } from "./TrimSelector";
+import { Dropdown } from "./Dropdown";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 
@@ -23,6 +24,8 @@ interface Props {
   onReset: () => void;
   onChooseInputs: () => void;
   onChooseOutput: () => void;
+  /// Opens the file dialog for a file-type option, identified by its key.
+  onChooseFile: (key: string) => void;
   onResetOutput: () => void;
   onChange: (key: string, value: ParamValue) => void;
   onChangeMany: (changes: Record<string, ParamValue>) => void;
@@ -35,16 +38,37 @@ interface Props {
 
 const CARD = "rounded-2xl bg-tile p-4";
 const CAPTION = "text-xs font-medium uppercase tracking-[0.15em] text-muted";
-const CONTROL = "h-11 rounded-xl bg-page px-4 text-sm text-fg ring-1 ring-line focus:outline-none focus:ring-2 focus:ring-blue";
 
 /// Number of bars drawn in the trim waveform.
 const WAVEFORM_BARS = 240;
+
+/// The help text under a control: its own help, or a toggle's or slider's help.
+function helpOf(param: ParamSpec): string | null {
+  if (param.kind.type === "toggle" || param.kind.type === "slider") {
+    return param.kind.help || param.help;
+  }
+  return param.help;
+}
+
+/// Bitrate slider limits and the MP3 rates LAME produces, in kb/s (matches the engine).
+const BITRATE_MIN = 8;
+const BITRATE_MAX = 320;
+const MP3_BITRATES = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+
+/// The largest MP3 rate that does not exceed `kbps`, as the encoder will use it.
+function mp3RateAtMost(kbps: number): number {
+  return MP3_BITRATES.filter((rate) => rate <= kbps).pop() ?? BITRATE_MIN;
+}
 
 /// Full settings page for one tool. The back button returns to the tool list.
 export function ToolPage(props: Props) {
   const { op, inputs, outputDir, values, error, jobs, onChangeMany } = props;
   const ready = inputs.length > 0;
-  const isTrim = op.id === "audio.trim";
+  // Trim and Omit pick a range on the waveform; Split picks one point; Bitrate reads the file's rate.
+  const isTrim = op.id === "audio.trim" || op.id === "audio.omit";
+  const isSplit = op.id === "audio.split";
+  const isBitrate = op.id === "audio.bitrate";
+  const hasWave = isTrim || isSplit || isBitrate;
   const isMerge = op.id === "audio.concat";
   const firstInput = inputs[0];
 
@@ -52,9 +76,9 @@ export function ToolPage(props: Props) {
   const [waveError, setWaveError] = useState<string | null>(null);
   const [loadingWave, setLoadingWave] = useState(false);
 
-  // Reads the waveform of the chosen file and selects the whole file.
+  // Reads the waveform of the chosen file and sets the defaults for its tool.
   useEffect(() => {
-    if (!isTrim) return;
+    if (!hasWave) return;
     setWave(null);
     setWaveError(null);
     if (!firstInput) return;
@@ -64,8 +88,16 @@ export function ToolPage(props: Props) {
       .then((result) => {
         if (!active) return;
         setWave(result);
-        if (result.duration > 0) {
+        if (result.duration > 0 && isTrim) {
           onChangeMany({ start: "0", end: result.duration.toFixed(3) });
+        }
+        if (result.duration > 0 && isSplit) {
+          onChangeMany({ point: (result.duration / 2).toFixed(3) });
+        }
+        if (isBitrate && result.bitrate_kbps > 0) {
+          // Start at the file's own bitrate, so nothing changes until the user moves the slider.
+          const original = Math.min(BITRATE_MAX, Math.max(BITRATE_MIN, Math.round(result.bitrate_kbps)));
+          onChangeMany({ bitrate: String(original) });
         }
       })
       .catch((e) => active && setWaveError(String(e)))
@@ -73,15 +105,25 @@ export function ToolPage(props: Props) {
     return () => {
       active = false;
     };
-    // The selection is set once per file; onChangeMany is stable enough for that.
-  }, [isTrim, firstInput]);
+    // The defaults are set once per file; onChangeMany is stable enough for that.
+  }, [hasWave, firstInput]);
 
-  const formParams = visibleParams(op, values).filter(
-    (param) => !isTrim || (param.key !== "start" && param.key !== "end"),
-  );
+  const formParams = visibleParams(op, values).filter((param) => {
+    if (isTrim) return param.key !== "start" && param.key !== "end";
+    if (isSplit) return param.key !== "point";
+    if (isBitrate) return param.key !== "bitrate";
+    return true;
+  });
   const trimStart = Number.parseFloat(String(values.start ?? "0")) || 0;
   const trimEndValue = String(values.end ?? "");
   const trimEnd = trimEndValue === "" ? (wave?.duration ?? 0) : Number.parseFloat(trimEndValue) || 0;
+  const splitPoint = Number.parseFloat(String(values.point ?? "0")) || 0;
+
+  // Bitrate: the slider runs from the minimum up to the file's own rate.
+  const originalKbps = wave && wave.bitrate_kbps > 0 ? Math.round(wave.bitrate_kbps) : null;
+  const bitrateMax = originalKbps === null ? BITRATE_MAX : Math.min(BITRATE_MAX, Math.max(BITRATE_MIN, originalKbps));
+  const bitrateValue = Number.parseFloat(String(values.bitrate ?? 128)) || 128;
+  const newKbps = mp3RateAtMost(Math.min(bitrateValue, bitrateMax));
 
   return (
     <section aria-label={`${op.label} settings`} className="space-y-4">
@@ -149,10 +191,66 @@ export function ToolPage(props: Props) {
         </div>
       )}
 
+      {isSplit && (
+        <div className={`${CARD} space-y-3`}>
+          <p className="text-sm font-medium text-fg">Select a point</p>
+          <TrimSelector
+            point
+            src={firstInput ? convertFileSrc(firstInput) : null}
+            wave={wave}
+            loading={loadingWave}
+            error={waveError}
+            start={splitPoint}
+            end={wave?.duration ?? 0}
+            onChange={(point) => onChangeMany({ point: point.toFixed(3) })}
+          />
+        </div>
+      )}
+
+      {isBitrate && (
+        <div className={`${CARD} space-y-5`}>
+          <div className="space-y-2 text-fg">
+            <p className="text-lg">
+              Original Bitrate{" "}
+              <span className="font-bold">{originalKbps === null ? "—" : `${originalKbps} kb/s`}</span>
+            </p>
+            <p className="text-lg">
+              New bitrate{" "}
+              <span className="font-bold underline underline-offset-4">{`${newKbps} kb/s`}</span>
+            </p>
+            {newKbps !== bitrateValue && (
+              <p className="text-xs text-muted">MP3 uses standard rates, so the slider value is rounded down.</p>
+            )}
+          </div>
+          <div className="flex items-center gap-4">
+            <input
+              id={`param-${op.id}-bitrate`}
+              type="range"
+              aria-label="New bitrate"
+              min={BITRATE_MIN}
+              max={bitrateMax}
+              step={1}
+              value={bitrateValue}
+              disabled={!firstInput}
+              onChange={(e) => props.onChange("bitrate", e.target.value)}
+              className="h-2 flex-1 accent-light"
+            />
+          </div>
+        </div>
+      )}
+
       {formParams.length > 0 && (
         <div className={`${CARD} grid grid-cols-2 gap-x-3 gap-y-5`}>
           {formParams.map((param) => {
             const id = `param-${op.id}-${param.key}`;
+            if (param.kind.type === "heading") {
+              return (
+                <h2 key={param.key} className="col-span-2 border-b border-line pb-2 text-sm font-semibold text-fg">
+                  {param.label}
+                </h2>
+              );
+            }
+
             const value = values[param.key] ?? param.kind.default;
 
             if (param.kind.type === "toggle") {
@@ -165,7 +263,10 @@ export function ToolPage(props: Props) {
                     onChange={(e) => props.onChange(param.key, e.target.checked)}
                     className="mt-0.5 h-5 w-5 shrink-0 accent-blue"
                   />
-                  <span className="text-sm font-medium text-fg">{param.label}</span>
+                  <span className="min-w-0">
+                    <span className="block text-sm font-medium text-fg">{param.label}</span>
+                    {helpOf(param) && <span className="block text-xs text-muted">{helpOf(param)}</span>}
+                  </span>
                 </label>
               );
             }
@@ -176,26 +277,13 @@ export function ToolPage(props: Props) {
                   <label htmlFor={id} className="block text-sm font-medium text-fg">
                     {param.label}
                   </label>
-                  <div className="relative">
-                    <select
-                      id={id}
-                      value={value as string}
-                      onChange={(e) => props.onChange(param.key, e.target.value)}
-                      style={{ colorScheme: "dark" }}
-                      className={`${CONTROL} w-full appearance-none pr-10`}
-                    >
-                      {param.kind.options.map((option) => (
-                        <option key={option.value} value={option.value} className="bg-page text-fg">
-                          {option.label}
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown
-                      size={16}
-                      aria-hidden="true"
-                      className="pointer-events-none absolute right-4 top-1/2 -translate-y-1/2 text-muted"
-                    />
-                  </div>
+                  <Dropdown
+                    id={id}
+                    value={value as string}
+                    options={param.kind.options}
+                    onChange={(next) => props.onChange(param.key, next)}
+                  />
+                  {helpOf(param) && <p className="text-xs text-muted">{helpOf(param)}</p>}
                 </div>
               );
             }
@@ -253,6 +341,19 @@ export function ToolPage(props: Props) {
                     className="h-11 rounded-xl"
                   />
                 )}
+
+                {param.kind.type === "file" && (
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="min-w-0 truncate text-sm text-fg" title={String(value)}>
+                      {value ? fileName(String(value)) : "No file chosen"}
+                    </span>
+                    <Button variant="light" onClick={() => props.onChooseFile(param.key)}>
+                      Browse
+                    </Button>
+                  </div>
+                )}
+
+                {helpOf(param) && <p className="text-xs text-muted">{helpOf(param)}</p>}
               </div>
             );
           })}
