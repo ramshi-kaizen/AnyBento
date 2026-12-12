@@ -1341,7 +1341,9 @@ pub fn waveform(path: &Path, bins: usize) -> OpResult<Waveform> {
         .map_err(|e| OpError::InvalidInput(format!("cannot read {}: {e}", path.display())))?
         .format;
     let track = format
-        .default_track()
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.sample_rate.is_some())
         .ok_or_else(|| OpError::InvalidInput("the file has no audio track".into()))?;
     let track_id = track.id;
     let params = track.codec_params.clone();

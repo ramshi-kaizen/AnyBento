@@ -24,7 +24,7 @@ function emptyDraft(op: OperationDescriptor): Draft {
 }
 
 /// Operations whose files each have their own selection (Merge).
-const SELECTS_PER_FILE = "audio.concat";
+const SELECTS_PER_FILE = new Set(["audio.concat", "video.join"]);
 
 /// Wide windows show settings on the left and the tool list on the right.
 /// Narrow windows show one of them at a time; the Back button returns to the list.
@@ -138,7 +138,7 @@ export default function App() {
         inputs: current.inputs,
         outputDir: current.outputDir,
         params:
-          op.id === SELECTS_PER_FILE
+          SELECTS_PER_FILE.has(op.id)
             ? {
                 ...requestParams(op, current.values),
                 // One entry per file, in order: null keeps the whole file.

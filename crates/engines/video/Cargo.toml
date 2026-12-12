@@ -7,3 +7,5 @@ edition.workspace = true
 anybento-core.workspace = true
 anybento-ffmpeg.workspace = true
 anybento-file-manager.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -8,6 +8,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { JobList } from "./JobList";
 import { MergeFiles } from "./MergeFiles";
 import { TrimSelector } from "./TrimSelector";
+import { VideoFramePicker } from "./VideoFramePicker";
 import { Dropdown } from "./Dropdown";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -69,12 +70,26 @@ export function ToolPage(props: Props) {
   const isSplit = op.id === "audio.split";
   const isBitrate = op.id === "audio.bitrate";
   const hasWave = isTrim || isSplit || isBitrate;
-  const isMerge = op.id === "audio.concat";
+  // Extract Photo picks one frame in a video player; the time is written to "time".
+  const isFrame = op.id === "video.extract_photo";
+  // Video Split picks its point on the video's own timeline, with no waveform.
+  const isVideoSplit = op.id === "video.split";
+  // Video Omit picks the part to remove as a range on the video's own timeline.
+  const isVideoOmit = op.id === "video.omit";
+  const isMerge = op.id === "audio.concat" || op.id === "video.join";
   const firstInput = inputs[0];
 
   const [wave, setWave] = useState<Waveform | null>(null);
   const [waveError, setWaveError] = useState<string | null>(null);
   const [loadingWave, setLoadingWave] = useState(false);
+  // Length of the chosen video, read from the player when it loads (Video Split only).
+  const [videoLength, setVideoLength] = useState<number | null>(null);
+  const videoWave: Waveform | null = videoLength ? { duration: videoLength, peaks: [], bitrate_kbps: 0 } : null;
+
+  // A newly chosen video has not loaded yet, so forget the old length.
+  useEffect(() => {
+    if (isVideoSplit || isVideoOmit) setVideoLength(null);
+  }, [isVideoSplit, isVideoOmit, firstInput]);
 
   // Reads the waveform of the chosen file and sets the defaults for its tool.
   useEffect(() => {
@@ -108,10 +123,17 @@ export function ToolPage(props: Props) {
     // The defaults are set once per file; onChangeMany is stable enough for that.
   }, [hasWave, firstInput]);
 
+  // A newly chosen video starts at its first frame.
+  useEffect(() => {
+    if (isFrame && firstInput) onChangeMany({ time: "0" });
+  }, [isFrame, firstInput]);
+
   const formParams = visibleParams(op, values).filter((param) => {
     if (isTrim) return param.key !== "start" && param.key !== "end";
-    if (isSplit) return param.key !== "point";
+    if (isSplit || isVideoSplit) return param.key !== "point";
+    if (isVideoOmit) return param.key !== "start" && param.key !== "end";
     if (isBitrate) return param.key !== "bitrate";
+    if (isFrame) return param.key !== "time";
     return true;
   });
   const trimStart = Number.parseFloat(String(values.start ?? "0")) || 0;
@@ -147,6 +169,7 @@ export function ToolPage(props: Props) {
 
       {isMerge ? (
         <MergeFiles
+          media={op.id === "video.join" ? "Video" : "Audio"}
           inputs={inputs}
           ranges={props.ranges}
           onAdd={props.onChooseInputs}
@@ -173,6 +196,15 @@ export function ToolPage(props: Props) {
           {ready ? "Change" : "Choose"}
         </Button>
       </div>
+      )}
+
+      {isFrame && (
+        <div className={CARD}>
+          <VideoFramePicker
+            src={firstInput ? convertFileSrc(firstInput) : null}
+            onChange={(seconds) => onChangeMany({ time: seconds.toFixed(3) })}
+          />
+        </div>
       )}
 
       {isTrim && (
@@ -203,6 +235,50 @@ export function ToolPage(props: Props) {
             start={splitPoint}
             end={wave?.duration ?? 0}
             onChange={(point) => onChangeMany({ point: point.toFixed(3) })}
+          />
+        </div>
+      )}
+
+      {isVideoSplit && (
+        <div className={`${CARD} space-y-3`}>
+          <p className="text-sm font-medium text-fg">Select a point</p>
+          <TrimSelector
+            point
+            video
+            src={firstInput ? convertFileSrc(firstInput) : null}
+            wave={videoWave}
+            loading={Boolean(firstInput)}
+            error={null}
+            start={splitPoint}
+            end={videoLength ?? 0}
+            onLoaded={(seconds) => {
+              if (!(seconds > 0)) return;
+              setVideoLength(seconds);
+              onChangeMany({ point: (seconds / 2).toFixed(3) });
+            }}
+            onChange={(point) => onChangeMany({ point: point.toFixed(3) })}
+          />
+        </div>
+      )}
+
+      {isVideoOmit && (
+        <div className={`${CARD} space-y-3`}>
+          <p className="text-sm font-medium text-fg">Select the part to remove</p>
+          <TrimSelector
+            video
+            src={firstInput ? convertFileSrc(firstInput) : null}
+            wave={videoWave}
+            loading={Boolean(firstInput)}
+            error={null}
+            start={trimStart}
+            end={Number.parseFloat(String(values.end ?? "")) || 0}
+            onLoaded={(seconds) => {
+              if (!(seconds > 0)) return;
+              setVideoLength(seconds);
+              // Start with the middle half selected, so the default already removes something.
+              onChangeMany({ start: (seconds / 4).toFixed(3), end: ((seconds * 3) / 4).toFixed(3) });
+            }}
+            onChange={(start, end) => onChangeMany({ start: start.toFixed(3), end: end.toFixed(3) })}
           />
         </div>
       )}
@@ -391,7 +467,7 @@ export function ToolPage(props: Props) {
         disabled={!ready}
         onClick={props.onRun}
       >
-        {isTrim ? "Start" : `Run ${op.label}`}
+        {isTrim ? "Start" : isFrame ? "Export Frame" : `Run ${op.label}`}
       </Button>
 
       <JobList jobs={jobs} onCancel={props.onCancel} onDismiss={props.onDismiss} />

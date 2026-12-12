@@ -653,7 +653,7 @@ fn pixels(req: &OperationRequest, key: &str) -> u32 {
 }
 
 /// Parses `SS`, `SS.mmm`, `MM:SS` or `HH:MM:SS.MS` into seconds.
-fn parse_clock(text: &str) -> OpResult<f64> {
+pub(crate) fn parse_clock(text: &str) -> OpResult<f64> {
     let invalid = || OpError::InvalidInput(format!("'{text}' is not a time; use HH:MM:SS.MS"));
     let mut seconds = 0.0;
     let parts: Vec<&str> = text.trim().split(':').collect();

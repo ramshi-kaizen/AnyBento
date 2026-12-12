@@ -15,6 +15,9 @@ interface Props {
   onChange: (start: number, end: number) => void;
   /// Point mode: one handle picks a split point instead of a range.
   point?: boolean;
+  /// Video mode: the preview shows the picture, and the length is reported when it loads.
+  video?: boolean;
+  onLoaded?: (seconds: number) => void;
 }
 
 /// Shortest selection the handles allow, in seconds.
@@ -22,11 +25,24 @@ const MIN_LENGTH = 0.05;
 
 /// Waveform with draggable start and end handles, a playhead that follows the
 /// preview, and a play/stop button. In point mode only the start handle is shown.
-export function TrimSelector({ src, wave, loading, error, start, end, onChange, point = false }: Props) {
+export function TrimSelector({
+  src,
+  wave,
+  loading,
+  error,
+  start,
+  end,
+  onChange,
+  point = false,
+  video = false,
+  onLoaded,
+}: Props) {
   const track = useRef<HTMLDivElement>(null);
-  const audio = useRef<HTMLAudioElement>(null);
+  // Audio or video, whichever the preview is; both are media elements.
+  const audio = useRef<HTMLMediaElement>(null);
   const dragging = useRef<"start" | "end" | null>(null);
   const [playing, setPlaying] = useState(false);
+  const [videoError, setVideoError] = useState<string | null>(null);
   /// Where the playhead is, in seconds; null hides it.
   const [position, setPosition] = useState<number | null>(null);
   const duration = wave?.duration ?? 0;
@@ -37,7 +53,25 @@ export function TrimSelector({ src, wave, loading, error, start, end, onChange, 
   useEffect(() => {
     setPlaying(false);
     setPosition(null);
+    setVideoError(null);
   }, [src]);
+
+  // In point mode the picture shows the chosen point whenever it changes, including the default.
+  // Seeks wait for the one in flight to finish, so a fast drag does not make the picture blink.
+  // The picture follows the handle being dragged: the split point, or either end of a range.
+  const seekTarget = useRef(start);
+  seekTarget.current = point || dragging.current !== "end" ? start : end;
+  const seekToPoint = () => {
+    const player = audio.current;
+    if (!video || !player || playing) return;
+    if (player.seeking || Math.abs(player.currentTime - seekTarget.current) <= 0.05) return;
+    player.currentTime = seekTarget.current;
+  };
+  useEffect(() => {
+    if (!video || playing) return;
+    if (point) setPosition(start);
+    seekToPoint();
+  }, [point, video, start, end, src, playing]);
 
   // Moves the playhead every frame while playing, and ends at the selection's end.
   useEffect(() => {
@@ -70,6 +104,7 @@ export function TrimSelector({ src, wave, loading, error, start, end, onChange, 
     const seconds = timeAt(event.clientX);
     if (point) {
       onChange(seconds, end);
+      // Show the picture at the point being dragged, and move the playhead there.
     } else if (dragging.current === "start") {
       onChange(Math.min(seconds, end - MIN_LENGTH), end);
     } else {
@@ -119,6 +154,35 @@ export function TrimSelector({ src, wave, loading, error, start, end, onChange, 
 
   return (
     <div className="space-y-3">
+      {video && (
+        <div className="relative flex aspect-video max-h-72 w-full items-center justify-center overflow-hidden rounded-xl bg-black">
+          {src ? (
+            <video
+              ref={(el) => {
+                audio.current = el;
+              }}
+              src={src}
+              preload="metadata"
+              playsInline
+              onLoadedMetadata={(e) => {
+                setVideoError(null);
+                onLoaded?.(e.currentTarget.duration);
+              }}
+              onSeeked={seekToPoint}
+              onError={() => setVideoError("This video could not be played. Check that its codec is installed.")}
+              onPause={() => setPlaying(false)}
+              onEnded={() => setPlaying(false)}
+              className="h-full w-full object-contain"
+            />
+          ) : (
+            <p className="px-4 text-center text-sm text-white/70">Choose a video to see its preview.</p>
+          )}
+          {videoError && (
+            <p className="absolute px-4 text-center text-sm text-white">{videoError}</p>
+          )}
+        </div>
+      )}
+
       <div className="flex items-center gap-3">
         <Button
           variant="light"
@@ -199,7 +263,12 @@ export function TrimSelector({ src, wave, loading, error, start, end, onChange, 
           )}
           {!ready && (
             <p className="absolute inset-0 flex items-center justify-center px-4 text-center text-sm text-muted">
-              {error ?? (loading ? "Reading the waveform…" : "Choose a file to see its waveform.")}
+              {error ??
+                (loading
+                  ? video
+                    ? "Loading the video…"
+                    : "Reading the waveform…"
+                  : "Choose a file to see its waveform.")}
             </p>
           )}
         </div>
@@ -218,7 +287,7 @@ export function TrimSelector({ src, wave, loading, error, start, end, onChange, 
         </div>
       )}
 
-      {src && (
+      {!video && src && (
         <audio
           ref={audio}
           src={src}

@@ -131,15 +131,15 @@ fn ext_of(path: &Path) -> String {
 fn registry_holds_every_operation_once() {
     let registry = default_registry();
     let descriptors = registry.descriptors();
-    assert_eq!(descriptors.len(), 24);
+    assert_eq!(descriptors.len(), 27);
     let ids: HashSet<_> = descriptors.iter().map(|d| d.id.clone()).collect();
-    assert_eq!(ids.len(), 24, "operation ids must be unique");
+    assert_eq!(ids.len(), 27, "operation ids must be unique");
 
     let mut per_group = std::collections::BTreeMap::new();
     for d in &descriptors {
         *per_group.entry(d.group.as_str()).or_insert(0) += 1;
     }
-    assert_eq!(per_group["Video"], 4);
+    assert_eq!(per_group["Video"], 7);
     assert_eq!(per_group["Audio"], 9);
     assert_eq!(per_group["PDF"], 1);
     assert_eq!(per_group["Archive"], 2);
@@ -1107,4 +1107,158 @@ fn video_compress_methods_apply_their_setting() {
         .expect_err("a too-small target should be refused")
         .to_string();
     assert!(refused.contains("too small"), "{refused}");
+}
+
+#[test]
+fn video_extract_audio_refuses_a_video_without_audio() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    let silent = ws.path().join("silent.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=160x120:rate=10",
+            "-an",
+            "-c:v",
+            "libx264",
+        ])
+        .arg(&silent)
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success());
+    let registry = default_registry();
+    let op = registry.get("video.extract_audio").unwrap();
+    let ctx = JobContext::new(CancelToken::new(), Arc::new(|_: Progress| {}));
+    let err = op
+        .run(&request(&[silent], ws.path(), json!({})), &ctx)
+        .expect_err("a silent video has no audio to extract")
+        .to_string();
+    assert!(err.contains("no audio track"), "{err}");
+}
+
+#[test]
+fn video_extract_audio_writes_each_format() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let input = vec![ws.path().join("sample.mp4")];
+    for format in ["m4a", "mp3", "aac", "wav", "flac", "ogg"] {
+        let out = run(
+            "video.extract_audio",
+            request(&input, ws.path(), json!({ "format": format })),
+        );
+        assert_eq!(ext_of(&out[0]), format, "{format}");
+        assert_eq!(
+            probe(&out[0], "a:0", "codec_type"),
+            "audio",
+            "{format} has no audio stream"
+        );
+    }
+}
+
+#[test]
+fn video_join_appends_clips_and_honours_ranges() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let inputs = vec![ws.path().join("sample.mp4"), ws.path().join("sample.mp4")];
+    // Two whole 2 s clips join to about 4 s.
+    let out = run(
+        "video.join",
+        request(&inputs, ws.path(), json!({ "format": "mp4" })),
+    );
+    let len: f64 = probe(&out[0], "v:0", "duration").parse().unwrap();
+    assert!((len - 4.0).abs() < 0.2, "joined {len:.2}s");
+    assert_eq!(probe(&out[0], "a:0", "codec_type"), "audio");
+
+    // A 0.5 s to 1.5 s selection from the first clip, and the whole second clip: about 3 s.
+    let mut params = json!({ "format": "mp4" });
+    params["ranges"] = json!(r#"[{"start":0.5,"end":1.5},null]"#);
+    let out = run("video.join", request(&inputs, ws.path(), params));
+    let len: f64 = probe(&out[0], "v:0", "duration").parse().unwrap();
+    assert!((len - 3.0).abs() < 0.2, "ranged join {len:.2}s");
+}
+
+#[test]
+fn video_join_fills_silence_for_a_clip_without_audio() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let silent = ws.path().join("silent.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=320x240:rate=10",
+            "-an",
+            "-c:v",
+            "libx264",
+        ])
+        .arg(&silent)
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success());
+    // A 2 s clip with audio, then a 1 s clip without: about 3 s, with an audio stream.
+    let inputs = vec![ws.path().join("sample.mp4"), silent];
+    let out = run("video.join", request(&inputs, ws.path(), json!({})));
+    let len: f64 = probe(&out[0], "v:0", "duration").parse().unwrap();
+    assert!((len - 3.0).abs() < 0.2, "joined {len:.2}s");
+    assert_eq!(probe(&out[0], "a:0", "codec_type"), "audio");
+}
+
+#[test]
+fn video_split_makes_two_parts_at_the_point() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let input = vec![ws.path().join("sample.mp4")];
+    // The sample is 2 s long; split at 0.5 s.
+    let out = run(
+        "video.split",
+        request(&input, ws.path(), json!({ "point": "0.5" })),
+    );
+    assert_eq!(out.len(), 2, "a split makes two files");
+    let first: f64 = probe(&out[0], "v:0", "duration").parse().unwrap();
+    let second: f64 = probe(&out[1], "v:0", "duration").parse().unwrap();
+    assert!((first - 0.5).abs() < 0.1, "first part {first:.2}s");
+    assert!((second - 1.5).abs() < 0.1, "second part {second:.2}s");
+    assert_eq!(ext_of(&out[0]), "mp4");
+}
+
+#[test]
+fn video_omit_removes_the_middle_and_joins_the_rest() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let input = vec![ws.path().join("sample.mp4")];
+    // The sample is 2 s long; remove 0.5 s to 1.0 s, leaving about 1.5 s.
+    let out = run(
+        "video.omit",
+        request(&input, ws.path(), json!({ "start": "0.5", "end": "1.0" })),
+    );
+    assert_eq!(out.len(), 1);
+    let length: f64 = probe(&out[0], "v:0", "duration").parse().unwrap();
+    assert!((length - 1.5).abs() < 0.1, "omitted video is {length:.2}s");
+    assert_eq!(ext_of(&out[0]), "mp4");
 }

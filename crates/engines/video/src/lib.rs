@@ -4,7 +4,7 @@
 
 use anybento_core::{
     InputSpec, JobContext, OpError, OpResult, Operation, OperationDescriptor, OperationRequest,
-    ParamKind, ParamSpec, Tone,
+    ParamKind, ParamSpec, SelectOption, Tone,
 };
 use anybento_ffmpeg::{Args, Ffmpeg};
 use anybento_file_manager::{reserve_file, stem_of, validate_inputs};
@@ -13,6 +13,9 @@ use std::sync::Arc;
 
 mod compress;
 mod convert;
+mod join;
+mod omit;
+mod split;
 
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v", "mkv", "avi", "webm"];
 const AUDIO_BITRATE_KBPS: f64 = 128.0;
@@ -23,6 +26,9 @@ pub fn operations() -> Vec<Arc<dyn Operation>> {
     vec![
         Arc::new(Convert),
         Arc::new(Compress),
+        Arc::new(join::Join),
+        Arc::new(split::Split),
+        Arc::new(omit::Omit),
         Arc::new(ExtractPhoto),
         Arc::new(ExtractAudio),
         Arc::new(VideoToGif),
@@ -204,6 +210,16 @@ impl Operation for ExtractPhoto {
 
 struct ExtractAudio;
 
+/// Audio formats for Extract Audio: (value, label).
+const AUDIO_FORMATS: &[(&str, &str)] = &[
+    ("m4a", "M4A"),
+    ("mp3", "MP3"),
+    ("aac", "AAC"),
+    ("wav", "WAV"),
+    ("flac", "FLAC"),
+    ("ogg", "OGG"),
+];
+
 impl Operation for ExtractAudio {
     fn descriptor(&self) -> OperationDescriptor {
         OperationDescriptor {
@@ -213,7 +229,22 @@ impl Operation for ExtractAudio {
             icon: "play-circle".into(),
             tone: Tone::Neutral,
             input: video_input("Videos", VIDEO_EXTENSIONS),
-            params: vec![],
+            params: vec![ParamSpec {
+                key: "format".into(),
+                visible_when: Vec::new(),
+                help: None,
+                label: "Output format".into(),
+                kind: ParamKind::Select {
+                    default: "m4a".into(),
+                    options: AUDIO_FORMATS
+                        .iter()
+                        .map(|(value, label)| SelectOption {
+                            value: (*value).into(),
+                            label: (*label).into(),
+                        })
+                        .collect(),
+                },
+            }],
         }
     }
 
@@ -221,32 +252,67 @@ impl Operation for ExtractAudio {
         let input = req.single_input()?;
         validate_inputs(&req.inputs, VIDEO_EXTENSIONS, Some("video/"))?;
         let ff = Ffmpeg::locate()?;
+        if !ff.has_audio(input)? {
+            return Err(OpError::InvalidInput(format!(
+                "{} has no audio track, so there is no audio to extract",
+                input.display()
+            )));
+        }
+        let format = req.text("format", "m4a");
+        // Each format: file extension, encoder, and the encoder's settings.
+        let (extension, encoder, settings): (&str, &str, &[(&str, &str)]) = match format.as_str() {
+            "m4a" => ("m4a", "aac", &[("-b:a", "192k")]),
+            "mp3" => ("mp3", "libmp3lame", &[("-b:a", "192k")]),
+            "aac" => ("aac", "aac", &[("-b:a", "192k")]),
+            "wav" => ("wav", "pcm_s16le", &[]),
+            "flac" => ("flac", "flac", &[]),
+            "ogg" => ("ogg", "libvorbis", &[("-q:a", "5")]),
+            other => {
+                return Err(OpError::InvalidInput(format!(
+                    "unsupported audio format: {other}"
+                )))
+            }
+        };
+        if !ff.has_encoder(encoder)? {
+            return Err(OpError::InvalidInput(format!(
+                "this FFmpeg build has no {encoder} encoder, so {format} cannot be written"
+            )));
+        }
         let duration = ff.duration(input)?;
         let out = reserve_file(
             &req.output_folder_for(input),
             &stem_of(input),
             "audio",
-            "m4a",
+            extension,
         )?;
-        // Copy the audio stream when it is already AAC; otherwise re-encode it.
-        let copy = Args::new()
-            .pair("-i", input)
-            .arg("-vn")
-            .pair("-c:a", "copy")
-            .arg(out.path());
-        match ff.run_job(ctx, copy, duration, "extract", (5.0, 100.0)) {
-            Ok(()) => {}
-            Err(OpError::Engine(_)) => {
-                ctx.report(5.0, "extract", "Re-encoding audio to AAC");
-                let encode = Args::new()
-                    .pair("-i", input)
-                    .arg("-vn")
-                    .pair("-c:a", "aac")
-                    .pair("-b:a", "192k")
-                    .arg(out.path());
-                ff.run_job(ctx, encode, duration, "extract", (5.0, 100.0))?;
+        let encode = || {
+            let mut args = Args::new()
+                .pair("-i", input)
+                .arg("-vn")
+                .pair("-c:a", encoder);
+            for (flag, value) in settings {
+                args = args.pair(flag, value);
             }
-            Err(e) => return Err(e),
+            args.arg(out.path())
+        };
+
+        if format == "m4a" {
+            // Copy the audio stream when it is already AAC; otherwise re-encode it.
+            let copy = Args::new()
+                .pair("-i", input)
+                .arg("-vn")
+                .pair("-c:a", "copy")
+                .arg(out.path());
+            match ff.run_job(ctx, copy, duration, "extract", (5.0, 100.0)) {
+                Ok(()) => {}
+                Err(OpError::Engine(_)) => {
+                    ctx.report(5.0, "extract", "Re-encoding audio to AAC");
+                    ff.run_job(ctx, encode(), duration, "extract", (5.0, 100.0))?;
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            ff.run_job(ctx, encode(), duration, "extract", (5.0, 100.0))?;
         }
         Ok(vec![out.commit()])
     }

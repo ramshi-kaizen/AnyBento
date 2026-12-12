@@ -11,6 +11,8 @@ import { Button } from "./ui/button";
 const WAVEFORM_BARS = 240;
 
 interface Props {
+  /// Which kind of file is listed, for the labels.
+  media: "Audio" | "Video";
   inputs: string[];
   ranges: Record<string, Range>;
   onAdd: () => void;
@@ -20,13 +22,14 @@ interface Props {
 
 /// The files to merge: one waveform and selection per file, a plus button to add
 /// files, and a minus button on each file to remove it.
-export function MergeFiles({ inputs, ranges, onAdd, onRemove, onSetRange }: Props) {
+export function MergeFiles({ media, inputs, ranges, onAdd, onRemove, onSetRange }: Props) {
   const [waves, setWaves] = useState<Record<string, Waveform>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const requested = useRef(new Set<string>());
 
-  // Reads the waveform of every file once.
+  // Reads the waveform of every audio file once. Video files have no waveform to read.
   useEffect(() => {
+    if (media === "Video") return;
     for (const path of inputs) {
       if (requested.current.has(path)) continue;
       requested.current.add(path);
@@ -34,21 +37,28 @@ export function MergeFiles({ inputs, ranges, onAdd, onRemove, onSetRange }: Prop
         .then((wave) => setWaves((prev) => ({ ...prev, [path]: wave })))
         .catch((e) => setErrors((prev) => ({ ...prev, [path]: String(e) })));
     }
-  }, [inputs]);
+  }, [inputs, media]);
+
+  // A video reports its length when its preview loads; that is the only timing it needs.
+  const onVideoLoaded = (path: string, seconds: number) => {
+    setWaves((prev) =>
+      prev[path] ? prev : { ...prev, [path]: { duration: seconds, peaks: [], bitrate_kbps: 0 } },
+    );
+  };
 
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between">
         <p className="text-xs font-medium uppercase tracking-[0.15em] text-muted">
-          Audio files ({inputs.length})
+          {media} files ({inputs.length})
         </p>
-        <Button variant="light" className="h-9 w-9 rounded-full p-0" onClick={onAdd} aria-label="Add audio">
+        <Button variant="light" className="h-9 w-9 rounded-full p-0" onClick={onAdd} aria-label={`Add ${media.toLowerCase()}`}>
           <Plus size={18} aria-hidden="true" />
         </Button>
       </div>
 
       {inputs.length === 0 && (
-        <p className="rounded-2xl bg-tile p-4 text-sm text-muted">No files yet. Press + to add audio.</p>
+        <p className="rounded-2xl bg-tile p-4 text-sm text-muted">No files yet. Press + to add {media.toLowerCase()}.</p>
       )}
 
       {inputs.map((path) => {
@@ -71,6 +81,8 @@ export function MergeFiles({ inputs, ranges, onAdd, onRemove, onSetRange }: Prop
               </Button>
             </div>
             <TrimSelector
+              video={media === "Video"}
+              onLoaded={(seconds) => onVideoLoaded(path, seconds)}
               src={convertFileSrc(path)}
               wave={wave}
               loading={!wave && !errors[path]}

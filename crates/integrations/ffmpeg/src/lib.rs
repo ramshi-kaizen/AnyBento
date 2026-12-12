@@ -89,6 +89,58 @@ impl Ffmpeg {
             .filter(|d| *d > 0.0))
     }
 
+    /// Whether the file has at least one audio stream.
+    pub fn has_audio(&self, path: &Path) -> OpResult<bool> {
+        let output = Command::new(&self.ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .stdin(Stdio::null())
+            .output()?;
+        if !output.status.success() {
+            return Err(OpError::InvalidInput(format!(
+                "ffprobe could not read {}",
+                path.display()
+            )));
+        }
+        Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+    }
+
+    /// Width and height of the first video stream, in pixels.
+    pub fn video_size(&self, path: &Path) -> OpResult<(u32, u32)> {
+        let output = Command::new(&self.ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .stdin(Stdio::null())
+            .output()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut parts = text.trim().split(',').map(|p| p.trim().parse::<u32>());
+        match (parts.next(), parts.next()) {
+            (Some(Ok(w)), Some(Ok(h))) if w > 0 && h > 0 => Ok((w, h)),
+            _ => Err(OpError::InvalidInput(format!(
+                "cannot read the picture size of {}",
+                path.display()
+            ))),
+        }
+    }
+
     /// Runs FFmpeg with `args` (output path last). `-y` is always passed:
     /// output files are reserved as empty placeholders by the file manager. Progress is mapped into
     /// `range` (percent) and reported under `stage`. `duration` is the input
