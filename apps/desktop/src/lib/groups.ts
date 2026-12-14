@@ -1,7 +1,7 @@
 import type { OperationDescriptor, ParamValue } from "./types";
 
 /// Order of the group headings in the design references.
-export const GROUP_ORDER = ["Video", "Audio", "PDF", "Archive", "Photo", "GIF"];
+export const GROUP_ORDER = ["Video", "Audio", "Documents", "Archive", "Photo", "GIF"];
 
 export interface OperationGroup {
   name: string;

@@ -13,9 +13,13 @@ use std::sync::Arc;
 
 mod compress;
 mod convert;
+mod filtered;
 mod join;
 mod omit;
+mod picture;
 mod split;
+mod stabilize;
+mod watermark;
 
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v", "mkv", "avi", "webm"];
 const AUDIO_BITRATE_KBPS: f64 = 128.0;
@@ -29,6 +33,11 @@ pub fn operations() -> Vec<Arc<dyn Operation>> {
         Arc::new(join::Join),
         Arc::new(split::Split),
         Arc::new(omit::Omit),
+        Arc::new(watermark::Watermark),
+        Arc::new(picture::Mirror),
+        Arc::new(stabilize::Stabilize),
+        Arc::new(picture::RemoveWatermark),
+        Arc::new(CreateGif),
         Arc::new(ExtractPhoto),
         Arc::new(ExtractAudio),
         Arc::new(VideoToGif),
@@ -421,6 +430,30 @@ impl Operation for LiveToMp4 {
     fn run(&self, req: &OperationRequest, ctx: &JobContext) -> OpResult<Vec<PathBuf>> {
         validate_inputs(&req.inputs, &["mov"], Some("video/"))?;
         mp4_convert(ctx, req, "live")
+    }
+}
+
+// ------------------------------------------------------------ video.create_gif
+
+/// The GIF converter for the Video section: the same settings as Video to GIF.
+struct CreateGif;
+
+impl Operation for CreateGif {
+    fn descriptor(&self) -> OperationDescriptor {
+        OperationDescriptor {
+            id: "video.create_gif".into(),
+            label: "Create GIF".into(),
+            group: "Video".into(),
+            icon: "film".into(),
+            tone: Tone::Accent,
+            input: video_input("Videos", VIDEO_EXTENSIONS),
+            params: fps_width_params(),
+        }
+    }
+
+    fn run(&self, req: &OperationRequest, ctx: &JobContext) -> OpResult<Vec<PathBuf>> {
+        validate_inputs(&req.inputs, VIDEO_EXTENSIONS, Some("video/"))?;
+        gif_convert(ctx, req, "gif")
     }
 }
 

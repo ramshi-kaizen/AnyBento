@@ -20,10 +20,10 @@ describe("groupOperations", () => {
       op("b", "Video"),
       op("c", "Archive"),
       op("d", "Audio"),
-      op("e", "PDF"),
+      op("e", "Documents"),
       op("f", "Photo"),
     ]);
-    expect(groups.map((g) => g.name)).toEqual(["Video", "Audio", "PDF", "Archive", "Photo", "GIF"]);
+    expect(groups.map((g) => g.name)).toEqual(["Video", "Audio", "Documents", "Archive", "Photo", "GIF"]);
   });
 
   it("keeps operations inside their group in registry order", () => {

@@ -141,6 +141,58 @@ impl Ffmpeg {
         }
     }
 
+    /// Frames per second of the first video stream, from its average frame rate.
+    pub fn frame_rate(&self, path: &Path) -> OpResult<f64> {
+        let output = Command::new(&self.ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=avg_frame_rate",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .stdin(Stdio::null())
+            .output()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let rate = match text.trim().split_once('/') {
+            Some((num, den)) => match (num.parse::<f64>(), den.parse::<f64>()) {
+                (Ok(num), Ok(den)) if den > 0.0 && num > 0.0 => num / den,
+                _ => 0.0,
+            },
+            None => text.trim().parse::<f64>().unwrap_or(0.0),
+        };
+        if rate > 0.0 {
+            Ok(rate)
+        } else {
+            Err(OpError::InvalidInput(format!(
+                "cannot read the frame rate of {}",
+                path.display()
+            )))
+        }
+    }
+
+    /// The video's frames as raw 8-bit grayscale at `width` x `height`, one after another.
+    pub fn gray_frames(&self, path: &Path, width: u32, height: u32) -> OpResult<Vec<u8>> {
+        let output = Command::new(&self.ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-an", "-vf"])
+            .arg(format!("scale={width}:{height},format=gray"))
+            .args(["-f", "rawvideo", "-pix_fmt", "gray", "-"])
+            .stdin(Stdio::null())
+            .output()?;
+        if !output.status.success() {
+            return Err(OpError::Engine(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
+        Ok(output.stdout)
+    }
+
     /// Runs FFmpeg with `args` (output path last). `-y` is always passed:
     /// output files are reserved as empty placeholders by the file manager. Progress is mapped into
     /// `range` (percent) and reported under `stage`. `duration` is the input
