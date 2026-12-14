@@ -131,17 +131,17 @@ fn ext_of(path: &Path) -> String {
 fn registry_holds_every_operation_once() {
     let registry = default_registry();
     let descriptors = registry.descriptors();
-    assert_eq!(descriptors.len(), 27);
+    assert_eq!(descriptors.len(), 34);
     let ids: HashSet<_> = descriptors.iter().map(|d| d.id.clone()).collect();
-    assert_eq!(ids.len(), 27, "operation ids must be unique");
+    assert_eq!(ids.len(), 34, "operation ids must be unique");
 
     let mut per_group = std::collections::BTreeMap::new();
     for d in &descriptors {
         *per_group.entry(d.group.as_str()).or_insert(0) += 1;
     }
-    assert_eq!(per_group["Video"], 7);
+    assert_eq!(per_group["Video"], 12);
     assert_eq!(per_group["Audio"], 9);
-    assert_eq!(per_group["PDF"], 1);
+    assert_eq!(per_group["Documents"], 3);
     assert_eq!(per_group["Archive"], 2);
     assert_eq!(per_group["Photo"], 4);
     assert_eq!(per_group["GIF"], 4);
@@ -476,14 +476,128 @@ fn audio_concat() {
     assert_eq!(ext_of(&out[0]), "wav");
 }
 
+fn gs_available() -> bool {
+    let ok = Command::new("gs")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        eprintln!("skipping: ghostscript is not installed");
+    }
+    ok
+}
+
+/// Writes a one-page PDF whose text is "Hello PDF", using Ghostscript.
+fn make_text_pdf(dir: &Path) -> PathBuf {
+    let ps = dir.join("sample.ps");
+    fs::write(
+        &ps,
+        "%!PS\n/Helvetica findfont 24 scalefont setfont\n72 700 moveto\n(Hello PDF) show\nshowpage\n",
+    )
+    .unwrap();
+    let pdf = dir.join("sample.pdf");
+    let status = Command::new("gs")
+        .args(["-q", "-dNOPAUSE", "-dBATCH", "-dSAFER", "-sDEVICE=pdfwrite"])
+        .arg(format!("-sOutputFile={}", pdf.display()))
+        .arg(&ps)
+        .status()
+        .expect("gs runs");
+    assert!(status.success(), "gs failed to create the sample PDF");
+    pdf
+}
+
 #[test]
-fn pdf_from_images_makes_one_page_per_image() {
+fn pdf_converter_writes_ps_pdf_and_text() {
+    if !gs_available() {
+        return;
+    }
     let ws = TempWorkspace::new().unwrap();
-    make_images(ws.path());
-    let inputs = [ws.path().join("sample.png"), ws.path().join("sample.jpg")];
-    let out = run("pdf.from_images", request(&inputs, ws.path(), json!({})));
-    let doc = lopdf::Document::load(&out[0]).expect("output is a readable PDF");
-    assert_eq!(doc.get_pages().len(), 2);
+    let input = make_text_pdf(ws.path());
+    for format in ["ps", "pdf"] {
+        let out = run(
+            "pdf.convert",
+            request(std::slice::from_ref(&input), ws.path(), json!({ "format": format })),
+        );
+        assert_eq!(ext_of(&out[0]), format);
+    }
+    let txt = run(
+        "pdf.convert",
+        request(std::slice::from_ref(&input), ws.path(), json!({ "format": "txt" })),
+    );
+    let text = fs::read_to_string(&txt[0]).unwrap();
+    assert!(text.contains("Hello PDF"), "unexpected text: {text:?}");
+}
+
+#[test]
+fn pdf_compressor_writes_a_pdf_at_each_level() {
+    if !gs_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    let input = make_text_pdf(ws.path());
+    for level in ["none", "high", "medium", "low"] {
+        let out = run(
+            "pdf.compress",
+            request(std::slice::from_ref(&input), ws.path(), json!({ "level": level })),
+        );
+        assert_eq!(ext_of(&out[0]), "pdf");
+        let text = fs::read(&out[0]).unwrap();
+        assert!(text.starts_with(b"%PDF"), "{level} did not write a PDF");
+    }
+}
+
+#[test]
+fn pdf_converter_opens_a_password_protected_pdf() {
+    if !gs_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    let plain = make_text_pdf(ws.path());
+    let locked = ws.path().join("locked.pdf");
+    let status = Command::new("gs")
+        .args(["-q", "-dNOPAUSE", "-dBATCH", "-dSAFER", "-sDEVICE=pdfwrite"])
+        .args(["-sUserPassword=secret", "-sOwnerPassword=owner"])
+        .args(["-dEncryptionR=3", "-dKeyLength=128"])
+        .arg(format!("-sOutputFile={}", locked.display()))
+        .arg(&plain)
+        .status()
+        .expect("gs runs");
+    assert!(status.success(), "gs failed to create the locked PDF");
+
+    let txt = run(
+        "pdf.convert",
+        request(
+            std::slice::from_ref(&locked),
+            ws.path(),
+            json!({ "format": "txt", "password": "secret" }),
+        ),
+    );
+    let text = fs::read_to_string(&txt[0]).unwrap();
+    assert!(text.contains("Hello PDF"), "unexpected text: {text:?}");
+}
+
+#[test]
+fn pdf_converter_writes_office_formats_when_libreoffice_is_installed() {
+    let installed = Command::new("soffice")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !installed || !gs_available() {
+        eprintln!("skipping: LibreOffice is not installed");
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    let input = make_text_pdf(ws.path());
+    for (format, ext) in [("docx", "docx"), ("odt", "odt"), ("xlsx", "xlsx")] {
+        let out = run(
+            "pdf.convert",
+            request(std::slice::from_ref(&input), ws.path(), json!({ "format": format })),
+        );
+        assert_eq!(ext_of(&out[0]), ext);
+        assert!(fs::metadata(&out[0]).unwrap().len() > 0);
+    }
 }
 
 #[test]
@@ -1261,4 +1375,112 @@ fn video_omit_removes_the_middle_and_joins_the_rest() {
     let length: f64 = probe(&out[0], "v:0", "duration").parse().unwrap();
     assert!((length - 1.5).abs() < 0.1, "omitted video is {length:.2}s");
     assert_eq!(ext_of(&out[0]), "mp4");
+}
+
+#[test]
+fn video_watermark_overlays_an_image_and_keeps_the_size() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let logo = ws.path().join("logo.png");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=64x64",
+            "-frames:v",
+            "1",
+        ])
+        .arg(&logo)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not make the test image");
+    let input = vec![ws.path().join("sample.mp4")];
+    let out = run(
+        "video.watermark",
+        request(
+            &input,
+            ws.path(),
+            json!({
+                "watermark": logo.to_string_lossy(),
+                "size": 20,
+                "position_x": 100,
+                "position_y": 100
+            }),
+        ),
+    );
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        probe(&out[0], "v:0", "width"),
+        probe(&input[0], "v:0", "width")
+    );
+    assert_eq!(
+        probe(&out[0], "v:0", "height"),
+        probe(&input[0], "v:0", "height")
+    );
+    let length: f64 = probe(&out[0], "v:0", "duration").parse().unwrap();
+    assert!(
+        (length - 2.0).abs() < 0.2,
+        "watermarked video is {length:.2}s"
+    );
+    assert_eq!(ext_of(&out[0]), "mp4");
+}
+
+#[test]
+fn video_picture_tools_keep_the_size_and_length() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let input = vec![ws.path().join("sample.mp4")];
+    let width = probe(&input[0], "v:0", "width");
+    let height = probe(&input[0], "v:0", "height");
+
+    for (id, params) in [
+        ("video.mirror", json!({ "direction": "horizontal" })),
+        ("video.mirror", json!({ "direction": "vertical" })),
+        ("video.stabilize", json!({})),
+        (
+            "video.remove_watermark",
+            json!({ "rect_x": "10", "rect_y": "10", "rect_w": "20", "rect_h": "15" }),
+        ),
+    ] {
+        let out = run(id, request(&input, ws.path(), params));
+        assert_eq!(probe(&out[0], "v:0", "width"), width, "{id} width");
+        assert_eq!(probe(&out[0], "v:0", "height"), height, "{id} height");
+        let length: f64 = probe(&out[0], "v:0", "duration").parse().unwrap();
+        assert!((length - 2.0).abs() < 0.2, "{id} is {length:.2}s");
+    }
+
+    // Without a selected area there is nothing to remove, so the engine refuses it.
+    let registry = default_registry();
+    let op = registry.get("video.remove_watermark").unwrap();
+    let ctx = JobContext::new(CancelToken::new(), Arc::new(|_: Progress| {}));
+    let refused = op
+        .run(&request(&input, ws.path(), json!({})), &ctx)
+        .expect_err("no area should be refused")
+        .to_string();
+    assert!(refused.contains("select the area"), "{refused}");
+}
+
+#[test]
+fn video_create_gif_writes_a_gif() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let ws = TempWorkspace::new().unwrap();
+    make_media(ws.path());
+    let input = vec![ws.path().join("sample.mp4")];
+    let out = run(
+        "video.create_gif",
+        request(&input, ws.path(), json!({ "fps": 5, "width": 160 })),
+    );
+    assert_eq!(ext_of(&out[0]), "gif");
 }

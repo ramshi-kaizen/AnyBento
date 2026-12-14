@@ -9,6 +9,9 @@ import { JobList } from "./JobList";
 import { MergeFiles } from "./MergeFiles";
 import { TrimSelector } from "./TrimSelector";
 import { VideoFramePicker } from "./VideoFramePicker";
+import { WatermarkPreview } from "./WatermarkPreview";
+import { VideoStage } from "./VideoStage";
+import { AreaSelect } from "./AreaSelect";
 import { Dropdown } from "./Dropdown";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -76,6 +79,10 @@ export function ToolPage(props: Props) {
   const isVideoSplit = op.id === "video.split";
   // Video Omit picks the part to remove as a range on the video's own timeline.
   const isVideoOmit = op.id === "video.omit";
+  // Add watermark previews the video with the image over it; its file and sliders sit in the form below.
+  const isWatermark = op.id === "video.watermark";
+  const isMirror = op.id === "video.mirror";
+  const isRemoveWatermark = op.id === "video.remove_watermark";
   const isMerge = op.id === "audio.concat" || op.id === "video.join";
   const firstInput = inputs[0];
 
@@ -132,6 +139,7 @@ export function ToolPage(props: Props) {
     if (isTrim) return param.key !== "start" && param.key !== "end";
     if (isSplit || isVideoSplit) return param.key !== "point";
     if (isVideoOmit) return param.key !== "start" && param.key !== "end";
+    if (isRemoveWatermark) return !param.key.startsWith("rect_");
     if (isBitrate) return param.key !== "bitrate";
     if (isFrame) return param.key !== "time";
     return true;
@@ -140,6 +148,12 @@ export function ToolPage(props: Props) {
   const trimEndValue = String(values.end ?? "");
   const trimEnd = trimEndValue === "" ? (wave?.duration ?? 0) : Number.parseFloat(trimEndValue) || 0;
   const splitPoint = Number.parseFloat(String(values.point ?? "0")) || 0;
+  const area = {
+    x: Number.parseFloat(String(values.rect_x ?? 0)) || 0,
+    y: Number.parseFloat(String(values.rect_y ?? 0)) || 0,
+    w: Number.parseFloat(String(values.rect_w ?? 0)) || 0,
+    h: Number.parseFloat(String(values.rect_h ?? 0)) || 0,
+  };
 
   // Bitrate: the slider runs from the minimum up to the file's own rate.
   const originalKbps = wave && wave.bitrate_kbps > 0 ? Math.round(wave.bitrate_kbps) : null;
@@ -258,6 +272,48 @@ export function ToolPage(props: Props) {
             }}
             onChange={(point) => onChangeMany({ point: point.toFixed(3) })}
           />
+        </div>
+      )}
+
+      {isWatermark && (
+        <div className={CARD}>
+          <WatermarkPreview
+            video={firstInput ? convertFileSrc(firstInput) : null}
+            image={values.watermark ? convertFileSrc(String(values.watermark)) : null}
+            size={Number.parseFloat(String(values.size ?? 20)) || 20}
+            x={Number.parseFloat(String(values.position_x ?? 50)) || 0}
+            y={Number.parseFloat(String(values.position_y ?? 90)) || 0}
+          />
+        </div>
+      )}
+
+      {isMirror && (
+        <div className={CARD}>
+          <VideoStage
+            src={firstInput ? convertFileSrc(firstInput) : null}
+            flip={values.direction === "vertical" ? "vertical" : "horizontal"}
+          />
+        </div>
+      )}
+
+      {isRemoveWatermark && (
+        <div className={`${CARD} space-y-3`}>
+          <p className="text-sm font-medium text-fg">Select the watermark area</p>
+          <VideoStage src={firstInput ? convertFileSrc(firstInput) : null}>
+            {firstInput && (
+              <AreaSelect
+                area={area}
+                onChange={(next) =>
+                  onChangeMany({
+                    rect_x: next.x.toFixed(2),
+                    rect_y: next.y.toFixed(2),
+                    rect_w: next.w.toFixed(2),
+                    rect_h: next.h.toFixed(2),
+                  })
+                }
+              />
+            )}
+          </VideoStage>
         </div>
       )}
 

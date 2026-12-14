@@ -48,7 +48,6 @@ tauri-build = "2"
 tauri-plugin-dialog = "2"
 # Image, PDF, archives, detection, audio
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
-lopdf = "0.38"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 tar = "0.4"
 zstd = "0.13"
